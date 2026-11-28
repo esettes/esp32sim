@@ -210,6 +210,24 @@ impl SocBus {
             self.board.spi_transfer(host, &transfer.tx, transfer.rx_len)
         };
         self.periph.gpspi_mut(host).finish_transfer(transfer, &rx);
+        // DMA_CONF (0x30) bit 27 DMA_RX_ENA: the received bytes go to the GDMA IN channel whose
+        // peripheral selection is this host (S3 GDMA: SPI2 = 0, SPI3 = 1), not to W0..W15.
+        if let Some(data) = self.periph.gpspi_mut(host).dma_rx.take() {
+            let peripheral = u32::from(host - 2);
+            match self.periph.gdma.in_channel_for(peripheral) {
+                Some(channel) => {
+                    if self.scatter_dma_in(channel, &data, Some(data.len() as u32), true).is_err() && self.periph.misc.strict_fault.is_none() {
+                        self.periph.misc.strict_fault = Some(format!("SPI{host}: GDMA IN descriptor fault while receiving {} bytes", data.len()));
+                    }
+                }
+                None => {
+                    if self.periph.misc.strict && self.periph.misc.strict_fault.is_none() {
+                        self.periph.misc.strict_fault = Some(format!(
+                            "SPI{host}: {} bytes received with DMA_RX_ENA but no GDMA IN channel runs for this host", data.len()));
+                    }
+                }
+            }
+        }
     }
 
     /// Collect one GP-SPI data phase (`host` 2 or 3) and its GDMA

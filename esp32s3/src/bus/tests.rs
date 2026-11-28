@@ -1861,3 +1861,51 @@ fn mmio_write_delivers_pending_time_and_leaves_the_post_write_budget() {
         assert_eq!(bus.periph.usb.int_raw & 2, raw, "write {reg:#x}={value}");
     }
 }
+
+#[test]
+fn spi2_dma_rx_scatters_miso_through_the_gdma_in_channel() {
+    // With DMA_CONF.DMA_RX_ENA the received bytes go to the GDMA IN channel bound to SPI2
+    // (peripheral 0), not to W0..W15; before this, the guest read its DMA buffer unchanged.
+    const RX_DESC: u32 = 0x3fc9_3000;
+    const RX_BUF: u32 = 0x3fc9_3100;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.board = Box::new(ProbeBoard { events: events.clone() });
+    for offset in (0..8).step_by(4) { bus.write32(RX_BUF + offset, 0x9724_9724).unwrap(); }
+    bus.write32(RX_DESC, (1 << 31) | 8).unwrap();              // owned by DMA, size 8
+    bus.write32(RX_DESC + 4, RX_BUF).unwrap();
+    bus.write32(RX_DESC + 8, 0).unwrap();
+    let channel = &mut bus.periph.gdma.inp[0];
+    channel.running = true; channel.peri_sel = 0; channel.desc = RX_DESC;
+
+    bus.write32(SPI2 + 0x30, 1 << 27).expect("DMA_RX_ENA failed");
+    bus.write32(SPI2 + 0x10, 1 << 28).expect("MISO phase failed");
+    bus.write32(SPI2 + 0x1c, 15).expect("data length failed");
+    bus.write32(SPI2, 1 << 24).expect("command failed");
+
+    assert_eq!(bus.periph.spi2.transfers, 1);
+    assert_eq!(bus.read8(RX_BUF).unwrap(), 0x50);
+    assert_eq!(bus.read8(RX_BUF + 1).unwrap(), 0x51);
+    assert_eq!(bus.periph.spi2.w[0], 0, "MISO must not also land in W0");
+}
+
+#[test]
+fn strict_mode_reports_unmodelled_registers_except_in_tolerated_blocks() {
+    const ASSIST_DEBUG: u32 = 0x600c_e05c;
+    const SENSITIVE: u32 = 0x600c_1004;
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.write32(ASSIST_DEBUG, 1).unwrap();
+    assert_eq!(bus.read32(ASSIST_DEBUG).unwrap(), 1, "without strict mode the register RAM answers");
+    assert!(bus.periph.misc.strict_fault.is_none());
+
+    bus.periph.misc.strict = true;
+    bus.periph.misc.strict_tolerated = vec![0xc1];
+    bus.write32(SENSITIVE, 0x20).unwrap();
+    assert_eq!(bus.read32(SENSITIVE).unwrap(), 0x20);
+    assert_eq!(bus.periph.misc.tolerated_counts.get(&0xc1), Some(&(1, 1)));
+    assert!(bus.periph.misc.strict_fault.is_none());
+
+    bus.read32(ASSIST_DEBUG).unwrap();
+    let fault = bus.periph.misc.strict_fault.take().expect("an unmodelled read must be reported");
+    assert!(fault.contains("ASSIST_DEBUG+0x05c"), "{fault}");
+}
