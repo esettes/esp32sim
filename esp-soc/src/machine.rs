@@ -425,6 +425,8 @@ impl<S: Soc> Machine<S> {
     #[inline(always)]
     fn finish_step(&mut self, core: usize, pc: u32, used: u32, trap: Option<Trap>) -> (u32, Option<Stop>) {
         if let Some(stop) = self.observe_execution(core, pc, used, trap) { return (used, Some(stop)); }
+        if let Some(fault) = self.bus.misc().strict_fault.take() { return (used, Some(Stop::Strict(fault))); }
+        if let Some(fault) = self.bus.board().take_fault() { return (used, Some(Stop::Strict(fault))); }
         self.refresh_irq();
         if self.exceptions >= self.dbg.stop_after_exceptions { return (used, Some(Stop::Exceptions(self.exceptions))); }
         (used, None)

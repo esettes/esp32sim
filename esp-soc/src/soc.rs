@@ -24,6 +24,8 @@ pub enum Stop {
     CostModel { core: usize, pc: u32, reason: String },
     /// A timing configuration or lifecycle event was rejected.
     CostModelLifecycle { kind: LifecycleKind, reason: String },
+    /// Strict mode: the guest did something the model cannot represent faithfully.
+    Strict(String),
 }
 
 /// Why `Machine::run_until_cycle` returned.

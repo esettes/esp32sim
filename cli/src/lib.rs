@@ -39,6 +39,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("  --web PORT            serve the board UI at http://127.0.0.1:PORT/ in real time");
     eprintln!("  --elf F               symbols for logs, traces and profiles (repeatable)");
     eprintln!("  --trace-fn PREFIX, --break PC, --watch ADDR, --peek ADDR,N, --profile, --vcd F, --debug AREAS, --no-jit");
+    eprintln!("  --strict [--strict-tolerate B,B...]  stop at an access no device decodes, except in the listed 4 KiB blocks (hex)");
     eprintln!("                        debugging; --no-jit is the oracle when a result looks wrong");
     eprintln!("  --adc PIN, --adc-raw PIN=N   last ADC sample at exit / a 12-bit count into that pad");
     eprintln!("  --sd IMG, --sd-rw IMG (P4) a card in the SD socket, copy-on-write / write-through;");
@@ -136,7 +137,7 @@ pub struct Opts {
     pub trace: bool, pub trace_from: u64, pub breaks: Vec<u32>, pub watch: Option<u32>, pub peeks: Vec<(u32, usize)>, pub pwm_pins: Vec<u8>, pub adc_pins: Vec<u8>, pub adc_raw: Vec<(u8, u16)>, pub disasms: Vec<(u32, usize)>,
     pub profile: bool, pub profile_blocks: bool, pub coverage: Option<Option<String>>, pub irq_latency: bool, pub vcd: Option<String>,
     pub regstat: Option<String>, pub regtrace: Option<String>, pub regtrace_max: u64, pub regtrace_from_pc: Option<u32>,
-    pub stubs: Vec<String>, pub trace_fns: Vec<String>, pub stop_exc: u64, pub log_periph: bool, pub no_jit: bool, pub debug: Vec<String>,
+    pub stubs: Vec<String>, pub trace_fns: Vec<String>, pub stop_exc: u64, pub log_periph: bool, pub strict: bool, pub strict_tolerate: Vec<u32>, pub no_jit: bool, pub debug: Vec<String>,
     /// `--cooja`: run as a Cooja-NG external mote over NDJSON on stdin/stdout (ESP32-C6 only)
     pub cooja: bool, pub cooja_slice_us: u64, pub cooja_verbose: bool, pub cooja_rx_at_end: bool,
     /// `--coproc c6:KEY=VALUE,...`: an ESP32-C6 co-processor on the P4's SDIO bus (`cosim`)
@@ -244,6 +245,8 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             "--trace-fn" => o.trace_fns.push(next()),
             "--stop-after-exceptions" => o.stop_exc = next().parse().expect("count"),
             "--log-periph" => o.log_periph = true,
+            "--strict" => o.strict = true,
+            "--strict-tolerate" => o.strict_tolerate.extend(next().split(',').map(|b| hex(b, "strict-tolerate block"))),
             "--no-jit" => o.no_jit = true,
             "--debug" => o.debug.push(next()),
             "--cooja" => o.cooja = true,
@@ -881,6 +884,8 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
     let boot = o.boot.clone().unwrap_or_else(|| if rom_boot { "rom".into() } else { "app".into() });
     let console = o.console.clone().unwrap_or_else(|| if rom_boot { "uart0".into() } else { "both".into() });
     m.bus.misc().log_unknown = o.log_periph;
+    m.bus.misc().strict = o.strict;
+    m.bus.misc().strict_tolerated = o.strict_tolerate.clone();
     if !o.breaks.is_empty() { m.add_observer(Box::new(Breakpoints { pcs: o.breaks.clone() })); }
     if o.trace { m.add_observer(Box::new(Trace { from: o.trace_from })); }
     let rom = o.rom.clone().or_else(|| find_rom(S::ROM_ELF));
@@ -1034,6 +1039,11 @@ fn report<S: Soc>(m: &mut Machine<S>, o: &Opts, stop: Stop, dt: f64) {
       if m.vq_stats[0] > 0 { eprintln!("[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = {:?}", m.vq_stats); }
       if st.iter().any(|s| s.0 > 0) { let b0 = st[0]; let b1 = st.get(1).copied().unwrap_or((0, 0, 0, 0)); eprintln!("[emu] blocks: {} built ({} cache flushes) core0, {} ({}) core1; jit: {} compiled, {} KB code", b0.0, b0.1, b1.0, b1.1, b0.2 + b1.2, (b0.3 + b1.3) / 1024); } }
     if m.stub_hits > 0 { eprintln!("[emu] stubs hit {} times", m.stub_hits); }
+    if o.strict {
+        let mut tolerated: Vec<_> = m.bus.misc().tolerated_counts.iter().map(|(&b, &c)| (b, c)).collect();
+        tolerated.sort();
+        eprintln!("[emu] strict: tolerated blocks (block: reads, writes) {:?}", tolerated);
+    }
     if let Some(p) = &o.tft_png { match m.write_tft_png(p, 3) { Ok(()) => eprintln!("[emu] wrote {}", p), Err(e) => eprintln!("[emu] png: {}", e) } }
     if let Some(p) = &o.gram_png { match m.write_gram_png(p) { Ok(()) => eprintln!("[emu] wrote {}", p), Err(e) => eprintln!("[emu] png: {}", e) } }
     if o.dump { eprintln!("{}", m.dump_regs()); }

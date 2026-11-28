@@ -56,14 +56,33 @@ pub struct Misc {
     pub cur_pc: u32,
     /// (pc, addr, value, write) of every access, while an observer wants them
     pub mmio_log: Option<Vec<(u32, u32, u32, bool)>>,
+    /// Strict mode: an access that no device decodes is recorded here instead of being
+    /// absorbed by the generic register RAM; the machine stops at the next step boundary.
+    pub strict: bool,
+    /// Blocks that strict mode still lets through to the generic register RAM. Each entry is
+    /// a declared, counted tolerance, not a model.
+    pub strict_tolerated: Vec<u32>,
+    /// Accesses let through per tolerated block: (block, reads, writes).
+    pub tolerated_counts: HashMap<u32, (u64, u64)>,
+    pub strict_fault: Option<String>,
 }
 impl Misc {
-    pub fn new() -> Misc { Misc { generic: HashMap::new(), active_optional: Vec::new(), optional_sources: [0; 4], seen: HashSet::new(), log_unknown: false, log_all: false, cur_pc: 0, mmio_log: None } }
+    pub fn new() -> Misc { Misc { generic: HashMap::new(), active_optional: Vec::new(), optional_sources: [0; 4], seen: HashSet::new(), log_unknown: false, log_all: false, cur_pc: 0, mmio_log: None, strict: false, strict_tolerated: Vec::new(), tolerated_counts: HashMap::new(), strict_fault: None } }
 }
 impl Default for Misc { fn default() -> Self { Self::new() } }
 
 fn note<P: DeviceSet>(p: &mut P, addr: u32, block: u32, off: u32, write: bool, v: u32) {
     let m = p.misc_mut();
+    if m.strict {
+        if m.strict_tolerated.contains(&block) {
+            let counts = m.tolerated_counts.entry(block).or_default();
+            if write { counts.1 += 1 } else { counts.0 += 1 }
+        } else if m.strict_fault.is_none() {
+            m.strict_fault = Some(format!("{} of unmodelled register {}+0x{:03x} ({:#010x}){} at pc={:#010x}",
+                if write { "write" } else { "read" }, P::block_name(block), off, addr,
+                if write { format!(" = {:#x}", v) } else { String::new() }, m.cur_pc));
+        }
+    }
     if !m.log_unknown { return; }
     if m.seen.insert((addr & !3, write)) {
         eprintln!("[periph] {} {}+0x{:03x} ({:#010x}) {} pc={:#010x}", if write { "W" } else { "R" }, P::block_name(block), off, addr, if write { format!("= {:#x}", v) } else { String::new() }, m.cur_pc);

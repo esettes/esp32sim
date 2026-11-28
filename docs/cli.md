@@ -122,6 +122,7 @@ Pads, units and the voltage curve are in [peripherals.md](peripherals.md#host-ad
 | `--vcd F` | GPIO edges and interrupt lines as a VCD waveform (1 ps units); retains block execution |
 | `--debug AREAS` | what the model prints: device names or prefixes (`spi`, `usb`, `i2c`, `wifi`, `gdma`, `sha`, `rsa`, `lcd_cam`, `sdmmc`, `usb_otg` for the P4's USB-OTG core and the host's link; `usb` also takes USB-Serial/JTAG), `net`, `wifi-frames`, `aes`, `rom`, `mmio`, `rt`; also `ESP_EMU_DEBUG=a,b` |
 | `--log-periph` | log the first access to every unknown peripheral register |
+| `--strict`, `--strict-tolerate B,B...` | stop the run at the first access no device decodes (an unknown peripheral register) or that a board reports it cannot represent, instead of answering it from register RAM; the listed blocks (hex, the 4 KiB block index from the peripheral base) keep the register RAM, and the end-of-run report counts their accesses |
 | `--no-jit` | run blocks through the interpreter instead of native code (aarch64 hosts compile blocks to machine code by default); the two must produce identical results, so this is the oracle when something looks wrong |
 | `--stop-after-exceptions N` | stop after N exceptions |
 | `--regtrace F`, `--regtrace-from-pc PC`, `--regtrace-max N` | register trace file for `hw/compare.py` |

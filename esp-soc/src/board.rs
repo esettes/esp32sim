@@ -130,6 +130,9 @@ pub trait BoardModel {
     fn encoder(&self) -> Option<(u8, u8)> { None }
     /// Lines for the end-of-run report.
     fn report(&self) -> String { String::new() }
+    /// Strict mode: a condition the board cannot represent faithfully (an absent device
+    /// addressed, an undriven input read...). The machine stops at the next step boundary.
+    fn take_fault(&mut self) -> Option<String> { None }
     /// Opt-in software drive after GPIO/IO_MUX writes and board attachment (including reset).
     /// Unlike raw latch changes, this observes route, mux and enable-only transitions.
     /// `uses_gpio_waveform` enables this callback as well as instruction-sized scheduling.
