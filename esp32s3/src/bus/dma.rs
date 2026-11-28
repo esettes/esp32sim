@@ -205,7 +205,7 @@ impl SocBus {
         }
         let pins = if host == 2 { self.spi2_pins.take() } else { self.spi3_pins.take() };
         let rx = if let Some(pins) = pins {
-            self.board.spi_transfer_pins(host, pins, &transfer.tx, transfer.rx_len)
+            self.board.spi_transfer_framed(host, pins, transfer.frame, &transfer.tx, transfer.rx_len)
         } else {
             self.board.spi_transfer(host, &transfer.tx, transfer.rx_len)
         };

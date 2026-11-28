@@ -18,10 +18,28 @@ macro_rules! fill_spi_w {
     }};
 }
 
+/// How the bytes of a GP-SPI transaction sit on the wire, for boards whose devices decode
+/// them (S3 TRM, SPI_USER, SPI_CTRL and SPI_MISC; IDF `spi_ll_master_set_mode`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SpiFrame {
+    /// USER.DOUTDIN: MISO is sampled during the MOSI data phase, so the `rx_len` received bytes
+    /// line up with the last `rx_len` transmitted bytes. Otherwise MISO follows every
+    /// transmitted byte (half duplex).
+    pub full_duplex: bool,
+    /// SPI mode 0-3, from MISC.CK_IDLE_EDGE (polarity) and USER.CK_OUT_EDGE.
+    pub mode: u8,
+    /// CTRL.WR_BIT_ORDER / RD_BIT_ORDER: least significant bit first on MOSI / MISO.
+    pub lsb_first_write: bool,
+    pub lsb_first_read: bool,
+    /// USER.USR_DUMMY: dummy clocks between the address and data phases (0 without one).
+    pub dummy_cycles: u32,
+}
+
 /// One complete transfer waiting for the board attached to a GP-SPI host.
 pub struct GpSpiTransfer {
     pub tx: Vec<u8>,
     pub rx_len: usize,
+    pub frame: SpiFrame,
     data_len: usize,
     rx_word_base: usize,
 }
@@ -105,7 +123,17 @@ impl GpSpi {
         }
         let rx_len = if user & (1 << 28) != 0 { data_bits.div_ceil(8) as usize } else { 0 };
         let rx_word_base = if user & (1 << 24) != 0 { 8 } else { 0 };
-        self.pending = Some(GpSpiTransfer { tx, rx_len, data_len, rx_word_base });
+        let ctrl = self.regs.read(0x08);
+        let idle_high = self.regs.read(0x20) & (1 << 29) != 0;
+        let out_edge = user & (1 << 9) != 0;
+        let frame = SpiFrame {
+            full_duplex: user & 1 != 0,
+            mode: match (idle_high, out_edge) { (false, false) => 0, (false, true) => 1, (true, true) => 2, (true, false) => 3 },
+            lsb_first_write: (ctrl >> 25) & 3 != 0,
+            lsb_first_read: (ctrl >> 23) & 3 != 0,
+            dummy_cycles: if user & (1 << 29) != 0 { (user1 & 255) + 1 } else { 0 },
+        };
+        self.pending = Some(GpSpiTransfer { tx, rx_len, frame, data_len, rx_word_base });
     }
 
     pub fn has_pending_transfer(&self) -> bool { self.pending.is_some() }
@@ -213,6 +241,24 @@ mod tests {
             spi.write(0x08, ctrl);
             assert_eq!(spi.wire_source_cycles(), expected, "USER={user:#x} CTRL={ctrl:#x}");
         }
+    }
+
+    #[test]
+    fn a_transfer_reports_its_duplex_mode_and_bit_order() {
+        let mut spi = GpSpi::new();
+        spi.write(0x1c, 15);
+        spi.write(0x10, (1 << 27) | (1 << 28) | 1 | (1 << 9));
+        spi.write(0x00, 1 << 24);
+        let transfer = spi.take_transfer().unwrap();
+        assert_eq!(transfer.frame, SpiFrame { full_duplex: true, mode: 1, lsb_first_write: false, lsb_first_read: false, dummy_cycles: 0 });
+        spi.finish_transfer(transfer, &[0, 0]);
+        spi.write(0x20, 1 << 29);
+        spi.write(0x08, 1 << 25);
+        spi.write(0x10, (1 << 27) | (1 << 28) | (1 << 29));
+        spi.write(0x14, 7);
+        spi.write(0x00, 1 << 24);
+        let transfer = spi.take_transfer().unwrap();
+        assert_eq!(transfer.frame, SpiFrame { full_duplex: false, mode: 3, lsb_first_write: true, lsb_first_read: false, dummy_cycles: 8 });
     }
 
     #[test]
@@ -343,7 +389,7 @@ mod octal_timing_tests {
         for divert in [false, true] {
             let mut spi = GpSpi { dma_rx_divert: divert, ..GpSpi::new() };
             spi.write(0x30, 1 << 27);                                     // DMA_RX_ENA
-            let t = GpSpiTransfer { tx: vec![0x9f], rx_len: 2, data_len: 0, rx_word_base: 0 };
+            let t = GpSpiTransfer { tx: vec![0x9f], rx_len: 2, frame: SpiFrame::default(), data_len: 0, rx_word_base: 0 };
             spi.finish_transfer(t, &[0x12, 0x34]);
             if divert { assert_eq!(spi.dma_rx.as_deref(), Some(&[0x12, 0x34][..])); }
             else { assert_eq!(spi.dma_rx, None); assert_eq!(spi.read(0x98) & 0xffff, 0x3412); }

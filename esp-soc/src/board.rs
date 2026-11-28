@@ -12,6 +12,8 @@ pub struct BoardEdge {
     pub level: bool,
 }
 
+pub use esp_periph::gpspi::SpiFrame;
+
 /// Physical routes for a single-lane SPI transaction. Output masks allow mirrored routes.
 /// `cs` contains asserted active-low hardware selects and low, enabled software GPIO selects.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -51,6 +53,11 @@ pub trait BoardModel {
     /// The default preserves the controller-based callback.
     fn spi_transfer_pins(&mut self, host: u8, _pins: SpiPins, tx: &[u8], rx_len: usize) -> Vec<u8> {
         self.spi_transfer(host, tx, rx_len)
+    }
+    /// The same transaction with its wire framing (duplex mode, SPI mode, bit order), for
+    /// boards whose devices decode the bytes. The default ignores the framing.
+    fn spi_transfer_framed(&mut self, host: u8, pins: SpiPins, _frame: SpiFrame, tx: &[u8], rx_len: usize) -> Vec<u8> {
+        self.spi_transfer_pins(host, pins, tx, rx_len)
     }
     /// Opt in to UART route decoding and receive polling. Cached by `attach_board_devices`.
     fn uses_uart_pins(&self) -> bool { false }
