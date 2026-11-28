@@ -33,6 +33,9 @@ pub struct SpiFrame {
     pub lsb_first_read: bool,
     /// USER.USR_DUMMY: dummy clocks between the address and data phases (0 without one).
     pub dummy_cycles: u32,
+    /// SCLK frequency from SPI_CLOCK, with the 80 MHz source clock `wire_source_cycles`
+    /// assumes (0 if the divider fields are invalid).
+    pub clock_hz: u32,
 }
 
 /// One complete transfer waiting for the board attached to a GP-SPI host.
@@ -132,6 +135,10 @@ impl GpSpi {
             lsb_first_write: (ctrl >> 25) & 3 != 0,
             lsb_first_read: (ctrl >> 23) & 3 != 0,
             dummy_cycles: if user & (1 << 29) != 0 { (user1 & 255) + 1 } else { 0 },
+            clock_hz: {
+                let clock = self.regs.read(0x0c);
+                if clock & (1 << 31) != 0 { 80_000_000 } else { 80_000_000 / ((((clock >> 18) & 15) + 1) * (((clock >> 12) & 63) + 1)) }
+            },
         };
         self.pending = Some(GpSpiTransfer { tx, rx_len, frame, data_len, rx_word_base });
     }
@@ -250,15 +257,16 @@ mod tests {
         spi.write(0x10, (1 << 27) | (1 << 28) | 1 | (1 << 9));
         spi.write(0x00, 1 << 24);
         let transfer = spi.take_transfer().unwrap();
-        assert_eq!(transfer.frame, SpiFrame { full_duplex: true, mode: 1, lsb_first_write: false, lsb_first_read: false, dummy_cycles: 0 });
+        assert_eq!(transfer.frame, SpiFrame { full_duplex: true, mode: 1, lsb_first_write: false, lsb_first_read: false, dummy_cycles: 0, clock_hz: 80_000_000 });
         spi.finish_transfer(transfer, &[0, 0]);
         spi.write(0x20, 1 << 29);
+        spi.write(0x0c, (3 << 18) | (9 << 12)); // 80 MHz / (4 * 10)
         spi.write(0x08, 1 << 25);
         spi.write(0x10, (1 << 27) | (1 << 28) | (1 << 29));
         spi.write(0x14, 7);
         spi.write(0x00, 1 << 24);
         let transfer = spi.take_transfer().unwrap();
-        assert_eq!(transfer.frame, SpiFrame { full_duplex: false, mode: 3, lsb_first_write: true, lsb_first_read: false, dummy_cycles: 8 });
+        assert_eq!(transfer.frame, SpiFrame { full_duplex: false, mode: 3, lsb_first_write: true, lsb_first_read: false, dummy_cycles: 8, clock_hz: 2_000_000 });
     }
 
     #[test]
