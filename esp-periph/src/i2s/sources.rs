@@ -20,11 +20,13 @@ pub struct PcmSource {
     queue: ClockedQueue<[i16; 2]>,
     tone: Option<(f64, f64, f64)>,
     clip: Option<Box<Clip>>,
+    /// The host said this input is silent (`declare_silence`), so its zeros are not a default.
+    declared_silence: bool,
 }
 /// A whole recording played once at its own rate (`play`), then silence.
 struct Clip { frames: Vec<[i16; 2]>, rate: u32, pos: f64 }
 impl Default for PcmSource {
-    fn default() -> Self { Self { pins: None, queue: ClockedQueue::new(32768, [0; 2], false).unwrap(), tone: None, clip: None } }
+    fn default() -> Self { Self { pins: None, queue: ClockedQueue::new(32768, [0; 2], false).unwrap(), tone: None, clip: None, declared_silence: false } }
 }
 impl PcmSource {
     pub fn new(rate: u32, pins: PcmPins) -> Result<Self, &'static str> {
@@ -34,7 +36,7 @@ impl PcmSource {
             PcmPins::Pdm { clk, data } => clk < 49 && data < 49 && clk != data,
         };
         if !valid { return Err("PCM source needs distinct GPIOs in 0..49"); }
-        Ok(Self { pins: Some(pins), queue: ClockedQueue::new(rate, [0; 2], false)?, tone: None, clip: None })
+        Ok(Self { pins: Some(pins), queue: ClockedQueue::new(rate, [0; 2], false)?, tone: None, clip: None, declared_silence: false })
     }
     pub fn queued_frames(&self) -> usize { self.queue.frames.len() }
     /// Routed sources retain the newest two seconds; per-port input accepts up to 65536 frames.
@@ -66,6 +68,13 @@ impl PcmSource {
         self.tone = None;
         self.clip = Some(Box::new(Clip { frames, rate, pos: 0.0 }));
         Ok(())
+    }
+    /// Declare this input silent: its zero samples are then a stated scenario, not a default.
+    pub fn declare_silence(&mut self) { self.declared_silence = true; }
+    /// Whether the samples this input gives were provided or declared by the host: a clip, a
+    /// tone, queued frames or declared silence. Otherwise they are the default zeros.
+    pub fn is_declared(&self) -> bool {
+        self.declared_silence || self.clip.is_some() || self.tone.is_some() || !self.queue.frames.is_empty()
     }
     pub fn clear(&mut self) { self.queue.frames.clear(); self.tone = None; self.clip = None; }
     pub(super) fn next(&mut self, rate: u32) -> [i16; 2] {

@@ -340,8 +340,15 @@ impl SocBus {
         let signals = esp_periph::i2s::RxSignals { data: if port == 0 { 25 } else { 30 }, clock: if port == 0 { [26, 27] } else { [31, 32] }, input_select_bit: 7, output_mask: 0x3ff };
         let mut bank = self.periph.i2s0.take_pcm_bank();
         let i2s = if port == 0 { &mut self.periph.i2s0 } else { &mut self.periph.i2s1 };
+        let declared_before = i2s.rx_input_declared();
         let bytes = i2s.receive(cycles, self.cycles, port == 0, &self.periph.gpio, signals, bank.as_deref_mut());
+        let declared = declared_before || i2s.rx_input_declared();
         let eof = i2s.read(0x64);
+        if !bytes.is_empty() && !declared && self.periph.misc.strict && self.periph.misc.strict_fault.is_none() {
+            // Strict mode: zeros nobody declared are invented samples (no microphone model).
+            self.periph.misc.strict_fault = Some(format!(
+                "I2S{port}: {} bytes received with no audio input declared (no microphone model or scenario)", bytes.len()));
+        }
         self.periph.i2s0.restore_pcm_bank(bank);
         let _ = self.scatter_dma_in(ch, &bytes, Some(eof), false);
         let i2s = if port == 0 { &mut self.periph.i2s0 } else { &mut self.periph.i2s1 };

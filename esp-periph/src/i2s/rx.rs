@@ -25,6 +25,11 @@ pub(super) struct RxState {
 }
 
 impl I2s {
+    /// Whether the last receive took samples the host provided or declared: a routed source, or
+    /// per-controller input with a clip, tone, queued frames or declared silence.
+    pub fn rx_input_declared(&self) -> bool {
+        self.rx.as_ref().is_some_and(|rx| rx.selected_source != 0 || rx.input.is_declared())
+    }
     /// Routed source slot chosen by the last receive interval, while RX is enabled.
     /// None before reception, after reset, or for per-controller input. This does not
     /// imply DMA progress or queued audio: a selected source may underrun. Inspection
