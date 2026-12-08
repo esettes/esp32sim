@@ -13,6 +13,7 @@ pub mod uart;
 pub mod usb_serial_jtag;
 pub mod systimer;
 pub mod timg;
+pub mod wdt_stages;
 pub mod gpio;
 pub mod ledc;
 pub mod mcpwm;
