@@ -3,6 +3,7 @@ pub mod bus;
 pub mod periph;
 pub mod i2c;
 pub mod soc;
+mod sleep;
 pub mod timing;
 pub mod rough_memory;
 pub mod memory_cost_model;

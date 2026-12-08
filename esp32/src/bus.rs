@@ -313,8 +313,8 @@ impl SocBus {
         }
         // IDF v5.5.4 rtc_cntl_reg.h:247-252,1281-1287: SLEEP_EN and
         // DIG_PWC.DG_WRAP_PD_EN distinguish deep sleep from light sleep.
-        if a == 0x3ff4_8018 && v & (1 << 31) != 0 {
-            self.enter_deep_sleep();
+        if a == 0x3ff4_8018 {
+            self.sleep_entry();
         }
         if self.pins_active {
             if let Some(port) = [0x3ff4_0000, 0x3ff5_0000, 0x3ff6_e000].iter().position(|&base| a == base) {
@@ -361,7 +361,7 @@ impl SocBus {
         self.board.advance_inputs_with_clock(self.cycles, &|pin| periph.pwm_output(u32::from(pin)));
         for edge in self.board.take_edges() {
             self.periph.gpio.set_input(edge.pin, edge.level);
-            self.ext0_wake();
+            self.poll_sleep_wake();
             self.irq_dirty = true;
             if let Some(events) = &mut self.gpio_events { events.push((edge.cycle, edge.pin, edge.level)); }
         }
@@ -649,7 +649,7 @@ impl Bus for SocBus {
         }
         let irq_changed = self.periph.tick(elapsed);
         self.irq_dirty |= irq_changed;
-        if self.deep_sleep { self.timer_wake(); }
+        if self.deep_sleep { self.poll_sleep_wake(); }
         self.i2s_step(elapsed);
         self.flush_rmt();
         self.flush_gpio();

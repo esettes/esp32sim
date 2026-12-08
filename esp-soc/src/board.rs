@@ -114,6 +114,10 @@ pub trait BoardModel {
     fn touch_irq(&self) -> Option<(u8, bool)> { None }
     /// Current board-driven GPIO input levels, used to reconnect a persistent board after reset.
     fn input_levels(&self) -> Vec<(u8, bool)> { Vec::new() }
+    /// GPIO pins wired to a device output the board does not model (an interrupt line it never
+    /// asserts), each with that device's description. A sleep that waits for one of them to wake
+    /// can never end, so chips that model sleep report it instead of sleeping forever.
+    fn unmodelled_wake_pins(&self) -> Vec<(u8, &'static str)> { Vec::new() }
     /// GPIO pins the board pulls low (bit n = GPIO n), so an undriven pad reads low there rather
     /// than high: a motor or LED driver whose gate has a pull-down. Chips that resolve undriven
     /// pads for the board (the S31) use it.

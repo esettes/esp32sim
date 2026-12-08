@@ -24,12 +24,14 @@ pub struct RtcCntl { pub ram: RegRam, pub slow_ticks: u64, pub time_latch: u64, 
                      /// S3 only: the SENS block at +0x800 converts on SAR_MEAS1_START (see `sens_meas`); the chip refreshes
                      /// `now_cycles` before each access so a waveform source is sampled at the right emulated time.
                      pub sens_adc: bool, pub analog: crate::analog::AnalogInputs, pub now_cycles: u64,
+                     /// Sleep requests and wake sources, on the chips that model them (`rtc_sleep`).
+                     pub(crate) sleep: Option<crate::rtc_sleep::Sleep>,
                      /// Stage 0's timeout is WDTCONFIG1 << this. 0 on chips without the implicit
                      /// multiplier; on S3 the chip keeps it at 1 + eFuse WDT_DELAY_SEL.
                      pub rwdt_stage0_shift: u32 }
 impl RtcCntl {
     pub fn preset_after_bootloader(&mut self) { self.ram.write(0xc0, 0xFFD7_0028); self.ram.write(0xc4, 0xFF0F_00F0); }
-    fn request_reset(&mut self, cause: u32) { if !self.sw_reset { self.sw_reset = true; self.reset_cause = cause; } }
+    pub(crate) fn request_reset(&mut self, cause: u32) { if !self.sw_reset { self.sw_reset = true; self.reset_cause = cause; } }
     /// Advance the watchdog by RTC slow-clock ticks.
     pub fn wdt_tick(&mut self, ticks: u64) {
         let conf0 = self.ram.read(self.wdt_base);
@@ -52,12 +54,13 @@ impl RtcCntl {
     pub fn new_c3() -> Self { Self::with_wdt_base(0x90) }
     pub fn with_wdt_base(wdt_base: u32) -> Self {
         let mut r = RtcCntl { ram: RegRam::new(), slow_ticks: 0, time_latch: 0, sw_reset: false, reset_cause: RST_POWERON, wdt_base, wdt: WatchdogStages::default(), wdt_unlocked: false,
-                              sens_adc: false, analog: crate::analog::AnalogInputs::new(240_000_000), now_cycles: 0, rwdt_stage0_shift: 0 };
+                              sens_adc: false, analog: crate::analog::AnalogInputs::new(240_000_000), now_cycles: 0, sleep: None, rwdt_stage0_shift: 0 };
         r.ram.write(0x38, 1 | (1 << 6));           // RESET_STATE: reset cause POWERON for both CPUs
         r.ram.write(0x74, 0);                        // CLK_CONF
         r
     }
     pub fn read(&mut self, off: u32) -> u32 {
+        if let Some(v) = self.sleep_read(off) { return v; }
         match off {
             0x10 => self.time_latch as u32, 0x14 => (self.time_latch >> 32) as u32,
             0xc => self.ram.read(off) | (1 << 30),  // TIME_UPDATE: valid
@@ -67,6 +70,7 @@ impl RtcCntl {
         }
     }
     pub fn write(&mut self, off: u32, v: u32) {
+        if self.sleep_write(off, v) { return; }
         let wdt = self.wdt_base;
         match off {
             0x0 => { if v & (1 << 31) != 0 { self.request_reset(RST_SW_SYS); } else if v & (1 << 5) != 0 { self.request_reset(RST_SW_CPU); } self.ram.write(off, v & !((1 << 31) | (1 << 5))); }   // OPTIONS0.SW_SYS_RST / SW_PROCPU_RST
@@ -121,4 +125,8 @@ impl Device for RtcCntl {
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { RtcCntl::write(self, off, v); WriteEffect::NONE }
     fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::RtcSlow) }
     fn tick(&mut self, ticks: u64) { self.slow_ticks += ticks; self.wdt_tick(ticks); }
+    /// While asleep with the RTC timer armed: the ticks to its wake target, so device time is
+    /// delivered (and the chip polls the wake) when it falls due.
+    fn has_deadline(&self) -> bool { self.sleep.is_some() }
+    fn next_deadline(&self) -> Option<u64> { self.sleep_ticks_left() }
 }

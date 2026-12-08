@@ -1,15 +1,29 @@
 //! Classic deep sleep only. Sources: ESP-IDF v5.5.4 components/soc/esp32/
 //! register/soc/rtc_cntl_reg.h and components/esp_hw_support/port/esp32/rtc_sleep.c.
-//! Entry is synchronous at SLEEP_EN; analog sequencing/delays are not simulated.
+//! Entry is synchronous at SLEEP_EN; analog sequencing/delays are not simulated. The RTC
+//! controller's side (entry, wake sources, cause) is the shared `esp_periph::rtc_sleep`; this
+//! file is what powering down does to the rest of the classic chip.
 use crate::bus::SocBus;
+use esp_periph::{SleepKind, SleepRegs};
+
+/// The classic layout, as offsets in `ClassicRtc`'s register file: WAKEUP_ENA [21:11] and
+/// WAKEUP_CAUSE [10:0] share the word the wrapper keeps at 0x34 (rtc_cntl_reg.h:505-529), DIG_PWC
+/// is 0x84, PWC 0x80, EXT_WAKEUP_CONF 0x60. EXT1 and light sleep are not modelled here: an
+/// EXT1-enabled sleep does not wake by pad, and a SLEEP_EN without DG_WRAP_PD_EN is only stored.
+pub(crate) static CLASSIC_SLEEP: SleepRegs = SleepRegs {
+    state0: 0x18, dig_pwc: 0x84, pwc: 0x80, slp_timer: (0x04, 0x08), wakeup_ena: (0x34, 11),
+    wakeup_cause: (0x34, 0x7ff), ext_wakeup_conf: 0x60, ext1: None, light: None,
+};
 
 impl SocBus {
+    /// After an RTC_CNTL write: power the digital domain down if it started a deep sleep.
+    pub(crate) fn sleep_entry(&mut self) {
+        if self.periph.rtc.0.take_sleep_entry() == Some(SleepKind::Deep) { self.enter_deep_sleep(); }
+    }
+
     #[inline(never)]
-    pub(crate) fn enter_deep_sleep(&mut self) {
+    fn enter_deep_sleep(&mut self) {
         let rtc = &self.periph.rtc.0.ram;
-        if rtc.read(0x84) & (1 << 31) == 0 {
-            return; // DIG_PWC.DG_WRAP_PD_EN: light sleep is not modeled.
-        }
         // PWC: SLOWMEM PD_EN/FORCE_PU/FORCE_PD = 17/16/15;
         // FASTMEM = 14/13/12 (rtc_cntl_reg.h:1153-1188).
         // Powered-down RAM becomes zero: deterministic model choice, not silicon contents.
@@ -33,51 +47,17 @@ impl SocBus {
             i2s.clock_enabled = false;
         }
         self.deep_sleep = true;
-        self.ext0_wake();
-        self.timer_wake();
+        self.poll_sleep_wake();
     }
 
-    /// Called only on entry and from the tick while asleep. RTC_TIMER_TRIG_EN is bit 3 of the cause:
-    /// ESP-IDF v5.5.4 esp_hw_support/port/esp32/include/soc/rtc.h:587.
-    pub(crate) fn timer_wake(&mut self) {
-        if self.deep_sleep && self.periph.rtc.sleep_ticks_left() == Some(0) { self.wake(1 << 3); }
-    }
-
-    fn wake(&mut self, cause: u32) {
-        let rtc = &mut self.periph.rtc.0;
-        rtc.ram.write(0x34, (rtc.ram.read(0x34) & !0x7ff) | cause);
-        rtc.ram.write(0x18, rtc.ram.read(0x18) & !(1 << 31));
-        rtc.reset_cause = 5; // esp_rom/esp32/include/esp32/rom/rtc.h DEEPSLEEP_RESET
-        rtc.sw_reset = true;
-        self.irq_dirty = true;
-    }
-
-    /// Called only on entry and GPIO input changes, never from tick/dispatch.
-    pub(crate) fn ext0_wake(&mut self) {
-        if !self.deep_sleep {
-            return;
-        }
-        let rtc = &mut self.periph.rtc.0;
-        // WAKEUP_ENA[22:11], EXT0 trigger bit 0; WAKEUP_CAUSE[10:0].
-        // rtc_cntl_reg.h:505-529; soc/rtc.h RTC_EXT0_TRIG_EN.
-        if rtc.ram.read(0x34) & (1 << 11) == 0 {
-            return;
-        }
-        let pwc = rtc.ram.read(0x80);
-        // RTC peripheral domain must be powered (PWC PD_EN/FORCE_PU/FORCE_PD).
-        if pwc & (1 << 18) != 0 || pwc & (1 << 20) != 0 && pwc & (1 << 19) == 0 {
-            return;
-        }
-        let Some(pin) = self.periph.adc.ext0_pad() else {
-            return;
-        };
-        let high = rtc.ram.read(0x60) & (1 << 30) != 0; // EXT_WAKEUP0_LV
-        if (self.periph.gpio.gpio.input & (1 << pin) != 0) != high {
-            return;
-        }
-        // rtc_sleep.c:249-270: only GPIO/SDIO can reject on classic, not EXT0.
-        // An already active EXT0 level therefore immediately wakes, not SLP_REJECT.
-        self.wake(1);
+    /// Called on entry, from the tick while asleep and on GPIO input changes, never from
+    /// dispatch. rtc_sleep.c:249-270: only GPIO/SDIO can reject on classic, not EXT0, so an
+    /// already active EXT0 level wakes at once rather than rejecting the sleep.
+    pub(crate) fn poll_sleep_wake(&mut self) {
+        if !self.deep_sleep { return; }
+        let gpio = &self.periph.gpio.gpio;
+        let ext0_level = self.periph.adc.ext0_pad().map(|pin| gpio.input & (1 << pin) != 0);
+        if self.periph.rtc.0.poll_wake(ext0_level, 0) { self.irq_dirty = true; }
     }
 }
 
@@ -145,7 +125,7 @@ mod tests {
         let mut b = SocBus::new(4 << 20, [0; 6]);
         b.write32(0x3ff4_8004, 100).unwrap();
         b.write32(0x3ff4_8038, 1 << (11 + 3)).unwrap();
-        assert_eq!(b.periph.rtc.sleep_ticks_left(), None);
+        assert_eq!(b.periph.rtc.0.sleep_ticks_left(), None);
     }
 
     #[test]
