@@ -339,6 +339,7 @@ mod tests {
         fn write16(&mut self, address: u32, value: u16) -> Result<(), Fault> { let o = self.off(address, 2)?; self.mem[o..o + 2].copy_from_slice(&value.to_le_bytes()); self.versions[o >> 8] += 1; self.versions[(o + 1) >> 8] += 1; Ok(()) }
         fn write32(&mut self, address: u32, value: u32) -> Result<(), Fault> { let o = self.off(address, 4)?; self.mem[o..o + 4].copy_from_slice(&value.to_le_bytes()); for version in &mut self.versions[o >> 8..=(o + 3) >> 8] { *version += 1; } Ok(()) }
         fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> { let o = self.off(pc, 4)?; Ok(self.mem[o..o + 4].try_into().unwrap()) }
+        fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> { self.fetch(pc).ok() }
         fn page_versions(&self) -> &[u32] { &self.versions }
         fn code_page(&mut self, pc: u32) -> u32 { pc.wrapping_sub(self.base) >> 8 }
     }
@@ -452,5 +453,116 @@ mod tests {
             cpu.interrupt = 0; cpu.intenable = TIMER_INTERRUPT.iter().fold(!0, |m, &l| m & !(1 << l));
             assert_eq!(cpu.cycles_until_wake(), None, "line {line}: only other interrupts enabled");
         }
+    }
+
+    /// A bus whose access at `at` fails with `fault`, presenting `lines` to the core.
+    struct RefusingBus { ram: FlatRam, at: u32, fault: Fault, lines: u32, unhandled: u32 }
+    impl Bus for RefusingBus {
+        fn note_code_page(&mut self, _vidx: u32) {}
+        fn read8(&mut self, a: u32) -> Result<u8, Fault> { if a == self.at { return Err(self.fault); } self.ram.read8(a) }
+        fn read16(&mut self, a: u32) -> Result<u16, Fault> { if a == self.at { return Err(self.fault); } self.ram.read16(a) }
+        fn read32(&mut self, a: u32) -> Result<u32, Fault> { if a == self.at { return Err(self.fault); } self.ram.read32(a) }
+        fn write8(&mut self, a: u32, v: u8) -> Result<(), Fault> { if a == self.at { return Err(self.fault); } self.ram.write8(a, v) }
+        fn write16(&mut self, a: u32, v: u16) -> Result<(), Fault> { self.ram.write16(a, v) }
+        fn write32(&mut self, a: u32, v: u32) -> Result<(), Fault> { self.ram.write32(a, v) }
+        fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> { if pc == self.at { return Err(self.fault); } self.ram.fetch(pc) }
+        fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> { if pc == self.at { return None; } self.ram.fetch_ahead(pc) }
+        fn page_versions(&self) -> &[u32] { self.ram.page_versions() }
+        fn interrupt_lines(&mut self) -> Option<u32> { Some(self.lines) }
+        fn stall_lines(&mut self) -> u32 { self.lines }
+        fn unhandled_fault(&mut self, _fault: Fault, _addr: u32, _pc: u32) { self.unhandled += 1; }
+    }
+    const BASE: u32 = 0x4037_0000;
+    const DATA: u32 = BASE + 0x40;
+    /// `l32i a2, a3, 0` (or `l8ui` with `byte`) then `nop`s, a3 = DATA, a2 = 0x55.
+    fn load_at(fault: Fault, lines: u32, byte: bool) -> (crate::Cpu, RefusingBus) {
+        let mut ram = FlatRam::new(BASE, 0x100);
+        ram.mem[..3].copy_from_slice(&[0x22, if byte { 0x03 } else { 0x23 }, 0x00]);
+        for i in (3..0x30).step_by(3) { ram.mem[i..i + 3].copy_from_slice(&[0xf0, 0x20, 0x00]); }
+        let mut cpu = crate::Cpu::new(0); cpu.pc = BASE; cpu.ps = 0; cpu.set_ar(3, DATA); cpu.set_ar(2, 0x55);
+        (cpu, RefusingBus { ram, at: DATA, fault, lines, unhandled: 0 })
+    }
+
+    #[test]
+    fn narrow_instruction_ram_load_raises_load_store_error() {
+        let (mut cpu, mut bus) = load_at(Fault::LoadStoreError, 0, true);
+        assert_eq!(cpu.step(&mut bus).kind, StepKind::TrapDuring(Trap::Exception(exc::LOAD_STORE_ERROR)));
+        assert_eq!((cpu.excvaddr, cpu.epc[1]), (DATA, BASE));
+    }
+
+    #[test]
+    fn held_load_takes_its_interrupt_at_the_load_or_reads_zero() {
+        // interrupt 1 (level 1) enabled: taken with EPC at the load, which runs again after it
+        let (mut cpu, mut bus) = load_at(Fault::Held, 1 << 1, false);
+        cpu.intenable = 1 << 1;
+        assert_eq!(cpu.step(&mut bus).kind, StepKind::TrapDuring(Trap::Interrupt(1)));
+        assert_eq!((cpu.epc[1], cpu.get_ar(2)), (BASE, 0x55));
+        // masked: the load completes with 0 and the interrupt stays pending
+        let (mut cpu, mut bus) = load_at(Fault::Held, 1 << 1, false);
+        cpu.intenable = 1 << 1; cpu.ps = 3;
+        let (_, trap) = cpu.run(&mut bus, 1);
+        assert_eq!((trap, cpu.pc, cpu.get_ar(2)), (None, BASE + 3, 0));
+        assert_ne!(cpu.interrupt & 1 << 1, 0);
+    }
+
+    #[test]
+    fn stalled_load_waits_while_its_interrupt_could_be_taken() {
+        // the stall waits to raise interrupt 1 (level 1), enabled and not masked
+        let (mut cpu, mut bus) = load_at(Fault::Stalled, 1 << 1, false);
+        cpu.intenable = 1 << 1;
+        let (_, trap) = cpu.run(&mut bus, 4);
+        assert_eq!((trap, cpu.pc, cpu.get_ar(2), bus.unhandled), (None, BASE, 0x55, 0));
+        // another interrupt arriving while stalled is taken at the load, which runs again after it
+        cpu.intenable |= 1 << 4;
+        cpu.set_irq(1 << 4);
+        assert_eq!(cpu.run(&mut bus, 4).1, Some(Trap::Interrupt(4)));
+        assert_eq!(cpu.epc[1], BASE);
+        // released: the load completes
+        let (mut cpu, mut bus) = load_at(Fault::Stalled, 1 << 1, false);
+        cpu.intenable = 1 << 1;
+        bus.at = 0;
+        bus.ram.write32(DATA, 0x1234).unwrap();
+        let (_, trap) = cpu.run(&mut bus, 1);
+        assert_eq!((trap, cpu.pc, cpu.get_ar(2)), (None, BASE + 3, 0x1234));
+    }
+
+    #[test]
+    fn stalled_load_reads_zero_while_its_interrupt_is_masked() {
+        let (mut cpu, mut bus) = load_at(Fault::Stalled, 1 << 1, false);
+        cpu.intenable = 1 << 1;
+        cpu.ps = 4;   // INTLEVEL 4, as ESP-IDF's panic handler runs
+        let (_, trap) = cpu.run(&mut bus, 1);
+        assert_eq!((trap, cpu.pc, cpu.get_ar(2), bus.unhandled), (None, BASE + 3, 0, 0));
+        // a stall on an interrupt the core has not enabled was not measured: reported
+        let (mut cpu, mut bus) = load_at(Fault::Stalled, 1 << 1, false);
+        let (_, trap) = cpu.run(&mut bus, 1);
+        assert_eq!((trap, cpu.get_ar(2), bus.unhandled), (None, 0, 1));
+    }
+
+    #[test]
+    fn refused_and_held_fetches() {
+        let mut ram = FlatRam::new(BASE, 0x100);
+        for i in (0..0x30).step_by(3) { ram.mem[i..i + 3].copy_from_slice(&[0xf0, 0x20, 0x00]); }
+        let mut bus = RefusingBus { ram, at: BASE + 6, fault: Fault::Blocked, lines: 1 << 1, unhandled: 0 };
+        let mut cpu = crate::Cpu::new(0); cpu.pc = BASE; cpu.ps = 0;
+        // the read-ahead stops before the refused instruction; reaching it raises IllegalInstruction there
+        let (used, trap) = cpu.run(&mut bus, 8);
+        assert_eq!((used, trap, cpu.pc), (2, None, BASE + 6));
+        assert_eq!(cpu.run(&mut bus, 8).1, Some(Trap::Exception(exc::ILLEGAL)));
+        assert_eq!(cpu.epc[1], BASE + 6);
+        // a held fetch takes its interrupt before the instruction
+        bus.fault = Fault::Held;
+        let mut cpu = crate::Cpu::new(0); cpu.pc = BASE + 6; cpu.ps = 0; cpu.intenable = 1 << 1;
+        assert_eq!(cpu.run(&mut bus, 8).1, Some(Trap::Interrupt(1)));
+        assert_eq!(cpu.epc[1], BASE + 6);
+    }
+
+    #[test]
+    fn reset_clears_the_fault_address() {
+        let (mut cpu, mut bus) = load_at(Fault::LoadStoreError, 0, true);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.excvaddr, DATA);
+        cpu.reset();
+        assert_eq!(cpu.excvaddr, 0);
     }
 }

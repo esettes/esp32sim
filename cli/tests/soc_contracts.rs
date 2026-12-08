@@ -39,12 +39,13 @@ fn check_last_flash_page(bus: &mut dyn SocBus, window_end: u32, page_size: usize
     let addr = window_end - page_size as u32 + 32;
     bus.write_flash(0, &image(addr, page_size)).unwrap();
     assert!(bus.boot_app(0).unwrap_err().contains("flash window"));
-    // A rejected segment must not leave its first page mapped.
-    assert!(bus.read8(addr).is_err());
+    // A rejected segment must not leave its first page mapped. Word reads: the S3 instruction
+    // bus refuses byte loads with LoadStoreError, mapped or not.
+    assert!(bus.read32(addr).is_err());
     bus.write_flash(0, &image(addr, page_size - 32)).unwrap();
     assert_eq!(bus.boot_app(0), Ok(addr));
-    assert_eq!(bus.read8(addr), Ok(0xa5));
-    assert_eq!(bus.read8(window_end - 1), Ok(0xa5));
+    assert_eq!(bus.read32(addr), Ok(0xa5a5_a5a5));
+    assert_eq!(bus.read32(window_end - 4), Ok(0xa5a5_a5a5));
 }
 
 #[test]

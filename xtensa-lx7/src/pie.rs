@@ -420,6 +420,7 @@ mod tests {
         fn write16(&mut self, a: u32, v: u16) -> Result<(), Fault> { self.0.write16(a, v) }
         fn write32(&mut self, a: u32, v: u32) -> Result<(), Fault> { self.0.write32(a, v) }
         fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> { self.0.fetch(pc) }
+        fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> { self.0.fetch_ahead(pc) }
     }
 
     struct Rng(u64);
@@ -608,6 +609,7 @@ mod timing_tests {
         fn write16(&mut self, a: u32, v: u16) -> Result<(), crate::Fault> { self.inner.write16(a, v) }
         fn write32(&mut self, a: u32, v: u32) -> Result<(), crate::Fault> { self.inner.write32(a, v) }
         fn fetch(&mut self, a: u32) -> Result<[u8; 4], crate::Fault> { self.inner.fetch(a) }
+        fn fetch_ahead(&mut self, a: u32) -> Option<[u8; 4]> { self.inner.fetch_ahead(a) }
         fn add_timing_penalty(&mut self, cycles: u32) { self.penalty += cycles; }
     }
     #[test]

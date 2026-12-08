@@ -153,6 +153,10 @@ impl Bus for Ram {
         if self.fetch_fault == Some(a) { return Err(Fault::Prohibited); }
         self.ram.fetch(a)
     }
+    fn fetch_ahead(&mut self, a: u32) -> Option<[u8; 4]> {
+        if self.fetch_fault == Some(a) { return None; }
+        self.ram.fetch_ahead(a)
+    }
     fn page_versions(&self) -> &[u32] {
         &self.versions
     }

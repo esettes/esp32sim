@@ -1,5 +1,6 @@
 //! Instruction execution (interpreter) for the LX7 core.
 use crate::bus::Bus;
+use crate::Fault;
 use crate::decode::{decode, Insn, Op};
 use crate::state::*;
 use emu_core::{CacheOperation, ControlEvent, ControlEventKind, StepKind, StepOutcome, TlbOperation};
@@ -44,9 +45,13 @@ impl Cpu {
 
     /// Unmasked pending interrupts (non-zero if `check_interrupts` would deliver one).
     #[inline]
-    pub fn check_interrupts_pending(&self) -> u32 {
+    pub fn check_interrupts_pending(&self) -> u32 { self.takeable(self.interrupt) }
+
+    /// The interrupts among `lines` the core would take now, were they pending.
+    #[inline]
+    pub fn takeable(&self, lines: u32) -> u32 {
         // NMI ignores both INTENABLE and PS.INTLEVEL (Xtensa ISA, section 4.4.6).
-        let pending = self.interrupt & (self.intenable | INTTYPE_NMI);
+        let pending = lines & (self.intenable | INTTYPE_NMI);
         if pending == 0 || self.clock_gated { return 0; }
         let mask_level = if self.excm() { self.intlevel().max(EXCM_LEVEL) } else { self.intlevel() };
         pending & (INT_ABOVE[mask_level as usize] | INTTYPE_NMI)
@@ -249,8 +254,8 @@ fn step_outcome_inner<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
     let (i, mar, bytes) = if hit { (e.insn, e.max_ar, e.bytes) } else {
         let bytes = match bus.fetch(pc) {
             Ok(b) => b,
-            Err(_) => {
-                let trap = cpu.raise_mem(exc::IFETCH_ERROR, pc);
+            Err(fault) => {
+                let trap = fetch_fault(cpu, bus, fault, pc);
                 return StepOutcome { pc, next_pc: cpu.pc, bytes: None, length: 0, kind: StepKind::TrapBefore(trap), control: None };
             }
         };
@@ -317,13 +322,66 @@ fn control_event(cpu: &Cpu, i: &Insn) -> Option<ControlEvent> {
 
 macro_rules! ld {
     ($cpu:expr, $bus:expr, $f:ident, $addr:expr) => {
-        match $bus.$f($addr) { Ok(v) => v as u32, Err(_) => return Err($cpu.raise_mem(exc::LOAD_PROHIBITED, $addr)) }
+        match $bus.$f($addr) {
+            Ok(v) => v as u32,
+            Err(fault) => match load_fault($cpu, $bus, fault, $addr) { LoadFault::Value(v) => v, LoadFault::Trap(t) => return Err(t), LoadFault::Stalled => return Ok(()) },
+        }
     };
 }
 macro_rules! st {
     ($cpu:expr, $bus:expr, $f:ident, $addr:expr, $v:expr) => {
-        if $bus.$f($addr, $v).is_err() { return Err($cpu.raise_mem(exc::STORE_PROHIBITED, $addr)); }
+        if let Err(fault) = $bus.$f($addr, $v) { return Err($cpu.raise_mem(if fault == Fault::LoadStoreError { exc::LOAD_STORE_ERROR } else { exc::STORE_PROHIBITED }, $addr)); }
     };
+}
+
+/// What a load whose bus access failed does next.
+pub(crate) enum LoadFault {
+    /// the load completes with this value
+    Value(u32),
+    /// an exception or interrupt was taken in its place
+    Trap(Trap),
+    /// the access is stalled: the instruction stays at `pc` and runs again
+    Stalled,
+}
+
+/// The core's response to a failed load. A held access (`Fault::Held`) takes the interrupt it
+/// raised if the core can take one now, so the load runs again after the handler returns;
+/// otherwise the load completes with 0, as a refused load does on the ESP32-S3. A stalled one
+/// waits while the core could take the interrupt it waits to raise, and otherwise reads 0; a
+/// stall on an interrupt the core has not enabled was not measured and is reported to the bus.
+#[cold]
+pub(crate) fn load_fault<B: Bus>(cpu: &mut Cpu, bus: &mut B, fault: Fault, addr: u32) -> LoadFault {
+    match fault {
+        Fault::Held => match take_held_interrupt(cpu, bus) { Some(t) => LoadFault::Trap(t), None => LoadFault::Value(0) },
+        Fault::Stalled => {
+            let lines = bus.stall_lines();
+            if lines & cpu.intenable == 0 { bus.unhandled_fault(fault, addr, cpu.pc); }
+            if cpu.takeable(lines) != 0 { LoadFault::Stalled } else { LoadFault::Value(0) }
+        }
+        Fault::LoadStoreError => LoadFault::Trap(cpu.raise_mem(exc::LOAD_STORE_ERROR, addr)),
+        _ => LoadFault::Trap(cpu.raise_mem(exc::LOAD_PROHIBITED, addr)),
+    }
+}
+
+/// The interrupt an access just raised (`Fault::Held`), taken at the current instruction if
+/// the core can take it: the bus presents the new lines before the interrupt check.
+#[cold]
+pub(crate) fn take_held_interrupt<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Option<Trap> {
+    let lines = bus.interrupt_lines()?;
+    <Cpu as emu_core::Core>::set_irq(cpu, lines);
+    cpu.check_interrupts()
+}
+
+/// The core's response to an instruction fetch at `pc` that failed: the illegal-instruction
+/// exception for a refused fetch (zero bytes decode as `ill`), the held interrupt or that
+/// exception for a held one, and the instruction-fetch error otherwise.
+#[cold]
+pub(crate) fn fetch_fault<B: Bus>(cpu: &mut Cpu, bus: &mut B, fault: Fault, pc: u32) -> Trap {
+    match fault {
+        Fault::Blocked => cpu.raise(exc::ILLEGAL),
+        Fault::Held => match take_held_interrupt(cpu, bus) { Some(t) => t, None => cpu.raise(exc::ILLEGAL) },
+        _ => cpu.raise_mem(exc::IFETCH_ERROR, pc),
+    }
 }
 
 /// The address of the 32-bit data access `i` is about to make, if it is one (EX133: only
@@ -475,7 +533,7 @@ pub(crate) fn control_taken(cpu: &Cpu, i: &Insn) -> bool {
 pub(crate) fn straddles<B: Bus>(bus: &mut B, target: u32) -> bool {
     // Only the length matters: with the density option, op0 8..=13 marks a 16-bit instruction.
     if target & 3 < 2 { return false; }
-    match bus.fetch(target) { Ok(b) => (target & 3) + if (8..=13).contains(&(b[0] & 0xf)) { 2 } else { 3 } > 4, Err(_) => false }
+    match bus.fetch_ahead(target) { Some(b) => (target & 3) + if (8..=13).contains(&(b[0] & 0xf)) { 2 } else { 3 } > 4, None => false }
 }
 
 /// EX138: cycles an instruction costs beyond the one every instruction is charged, from the

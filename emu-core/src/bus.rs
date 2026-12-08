@@ -10,6 +10,23 @@ pub enum Fault {
     Prohibited,
     /// address is not aligned for this access width
     Misaligned,
+    /// the memory does not support this access width (an 8- or 16-bit access to an
+    /// instruction RAM): the Xtensa `LoadStoreErrorCause`
+    LoadStoreError,
+    /// a fetch the memory protection refused without raising anything the core takes now: it
+    /// reads as zero bytes, so the core raises its illegal-instruction exception at `pc`
+    Blocked,
+    /// the access raised an interrupt and waits for it: the core takes the interrupt now if it
+    /// can (`Bus::interrupt_lines`), and the instruction runs again after it returns; if it
+    /// cannot, the access completes as refused (a load reads 0, a fetch is `Blocked`)
+    Held,
+    /// the access cannot complete yet and waits for an interrupt it will raise on the lines
+    /// `Bus::stall_lines` names: while the core could take that interrupt, the instruction does
+    /// not complete and runs again, and the core may take other interrupts at it in between;
+    /// while the core has it masked, the access completes as refused (a load reads 0). Measured
+    /// on the ESP32-S3 with a PMS monitor whose CLR is held (timer interrupts kept running on
+    /// the waiting core; the panic handler, at INTLEVEL 4, read 0)
+    Stalled,
 }
 
 /// Number of entries in a bus's software TLB and the write-version page size, fixed here
@@ -143,6 +160,21 @@ pub trait Bus {
     /// implement this. Wrappers must forward it; buses that always bump explicitly do nothing.
     /// Requiring the method prevents wrappers from silently disabling invalidation.
     fn note_code_page(&mut self, vidx: u32);
+    /// The running core's interrupt inputs as the devices drive them now, for a core deciding
+    /// inside an instruction whether to take the interrupt an access just raised
+    /// (`Fault::Held`). `None` when the bus cannot tell; the access then completes as refused.
+    #[inline(always)]
+    fn interrupt_lines(&mut self) -> Option<u32> { None }
+    /// The running core's interrupt lines a stalled access (`Fault::Stalled`) waits to raise.
+    /// `0` when the bus cannot tell; the access then completes as refused.
+    #[inline(always)]
+    fn stall_lines(&mut self) -> u32 { 0 }
+    /// A core path that has no measured response to `fault` (generated code, which answers
+    /// every failed access with an access exception, or a stall on an interrupt the core has
+    /// not enabled) took the access at `addr` by the instruction at `pc`; a strict bus records
+    /// it as unmodelled. Ignored by default.
+    #[inline(always)]
+    fn unhandled_fault(&mut self, fault: Fault, addr: u32, pc: u32) { let _ = (fault, addr, pc); }
     /// The pc of the instruction about to execute, for buses that attribute accesses to code.
     #[inline(always)]
     fn note_pc(&mut self, pc: u32) { let _ = pc; }
@@ -220,6 +252,8 @@ impl Bus for FlatRam {
     fn write16(&mut self, a: u32, v: u16) -> Result<(), Fault> { let o = self.off(a, 2)?; self.mem[o..o + 2].copy_from_slice(&v.to_le_bytes()); self.ver += 1; Ok(()) }
     fn write32(&mut self, a: u32, v: u32) -> Result<(), Fault> { let o = self.off(a, 4)?; self.mem[o..o + 4].copy_from_slice(&v.to_le_bytes()); self.ver += 1; Ok(()) }
     fn page_versions(&self) -> &[u32] { std::slice::from_ref(&self.ver) }
+    /// `fetch` has no side effects here.
+    fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> { self.fetch(pc).ok() }
     fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> {
         let o = self.off(pc, 1)?;
         let mut b = [0u8; 4];

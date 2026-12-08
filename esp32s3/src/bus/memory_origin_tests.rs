@@ -227,14 +227,17 @@ fn next_block_prefix_stores_invalidate_the_watched_previous_page() {
     for offset in 0..=2 {
         let mut bus = SocBus::new(65536, 65536, [0; 6]);
         let address = IRAM_LOW + 0x1_0000 + offset;
-        bus.write8(address, 1).unwrap(); // Publish an unwatched mapping first.
+        // A byte store to instruction RAM raises LoadStoreError on the S3: store through the
+        // data-bus alias of the same SRAM bytes (0x3FC9_0000 is 0x4038_0000).
+        let alias = DRAM_LOW + 0x8000 + offset;
+        bus.write8(alias, 1).unwrap(); // Publish an unwatched mapping first.
         let previous = bus.code_page(IRAM_LOW + 0xffff);
         let current = bus.code_page(address);
         bus.note_code_page(previous);
         let before = bus.page_ver.clone();
-        bus.write8(address, 2).unwrap();
+        bus.write8(alias, 2).unwrap();
         assert_eq!(bus.page_ver[previous as usize], before[previous as usize] + 1, "offset {offset}");
         assert_eq!(bus.page_ver[current as usize], before[current as usize] + 1, "offset {offset}");
-        assert_eq!(bus.read8(address).unwrap(), 2);
+        assert_eq!(bus.read8(alias).unwrap(), 2);
     }
 }

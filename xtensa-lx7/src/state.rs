@@ -267,6 +267,10 @@ impl Cpu {
         // 2010, 4.4.6.2); 0 follows silicon: on an ESP32-S3 the bootloader's first early-log
         // timestamp after esp_restart() (RTC_SW_CPU_RST) is the cold boot's (EX259).
         self.ccount = 0;
+        // EXCVADDR is undefined after a reset too; 0 follows silicon: on an ESP32-S3, a panic
+        // after an RTC_SW_CPU_RST that followed a LoadStoreError dumps EXCVADDR 0, not the
+        // earlier fault's address (eng-g02 fault-sequence watch log, cases 0 and 1).
+        self.excvaddr = 0;
         #[cfg(target_arch = "wasm32")]
         self.refresh_event();
     }
