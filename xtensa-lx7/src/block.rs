@@ -422,7 +422,7 @@ fn run_block_profiled<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, 
 fn run_block_inner<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap>) {
     // memo-s2: the common no-interrupt case without the call and its returned Option
     if cpu.check_interrupts_pending() != 0 { if let Some(t) = cpu.check_interrupts() { return (1, Some(t)); } }
-    if cpu.waiting { cpu.advance_ccount(cpu.approximate_cpi); return (1, None); }
+    if cpu.waiting { if !cpu.clock_gated { cpu.advance_ccount(cpu.approximate_cpi); } return (1, None); }
     #[cfg(target_arch = "wasm32")]
     {
         if cpu.blocks.memo.0 == cpu.pc {

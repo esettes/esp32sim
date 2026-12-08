@@ -144,6 +144,11 @@ pub struct Cpu {
     pub gpio_out: u32,
     /// halted by WAITI until an interrupt arrives
     pub waiting: bool,
+    /// The SoC stopped this core's clock (light or deep sleep): it neither executes, counts
+    /// CCOUNT nor takes interrupts until `set_clock_gated(false)`. `waiting` is held true meanwhile
+    /// so schedulers treat the core as idle; `waiting_before_gate` is what it was.
+    pub clock_gated: bool,
+    pub waiting_before_gate: bool,
     /// Previous external interrupt input levels, used to detect rising edges.
     pub ext_irq_lines: u32,
     pub insn_count: u64,
@@ -221,7 +226,7 @@ impl Cpu {
             configid: [0xC2ECFAFE, 0x22F86EDF],   // reported by real S3 (informational)
             fr: [0; 16], fcr: 0, fsr: 0,
             qr: [0; 8], accx: [0; 2], qacc_h: [0; 5], qacc_l: [0; 5], sar_byte: 0, fft_bit_width: 0, ua_state: [0; 4], gpio_out: 0,
-            waiting: false, ext_irq_lines: 0, insn_count: 0,
+            waiting: false, clock_gated: false, waiting_before_gate: false, ext_irq_lines: 0, insn_count: 0,
             icache: vec![crate::decode::CacheEntry::EMPTY; crate::decode::ICACHE_SIZE],
             #[cfg(target_arch = "wasm32")]
             jit_helped: false,
@@ -233,6 +238,13 @@ impl Cpu {
         };
         c.reset();
         c
+    }
+
+    /// Stop or restart the core's clock. Resuming leaves the core exactly as it was stopped.
+    pub fn set_clock_gated(&mut self, gated: bool) {
+        if gated == self.clock_gated { return; }
+        if gated { self.waiting_before_gate = self.waiting; self.waiting = true; } else { self.waiting = self.waiting_before_gate; }
+        self.clock_gated = gated;
     }
 
     /// Processor reset state (XEA2): PS.INTLEVEL=15, EXCM=1, WOE=0, UM=0, RING=0.
@@ -250,6 +262,7 @@ impl Cpu {
         self.icountlevel = 0;
         self.memctl = 1;      // observed reset value on ESP32-S3 silicon (rsr.memctl in the ROM reset path)
         self.waiting = false;
+        self.clock_gated = false;
         // The ISA leaves CCOUNT undefined after a processor reset (Xtensa ISA Reference Manual,
         // 2010, 4.4.6.2); 0 follows silicon: on an ESP32-S3 the bootloader's first early-log
         // timestamp after esp_restart() (RTC_SW_CPU_RST) is the cold boot's (EX259).
