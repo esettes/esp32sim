@@ -47,6 +47,9 @@ impl Soc for S3 {
         c.set_ar(1, 0x3FCE_B000);     // bootloader stack (in DRAM, app treats as free)
         c.set_ar(0, 0);
     }
+    /// PMS monitors, RTC FAST permissions and interrupt lines belong to the running core.
+    #[inline(always)]
+    fn select_core(bus: &mut SocBus, core: usize) { bus.core = core; }
     fn irqs(bus: &SocBus, out: &mut [u32]) { let (l0, l1) = bus.periph.cpu_lines_both(); out[0] = l0; out[1] = l1; }
     /// A sleeping chip's cores have their clocks stopped: they resume where they were on a light
     /// sleep's wake; a deep sleep's wake resets them.
@@ -207,6 +210,7 @@ impl esp_soc::SocBus for SocBus {
         p.i2s0.pcm = old.i2s0.pcm; p.i2s0.frames_out = old.i2s0.frames_out; p.i2s1.pcm = old.i2s1.pcm; p.i2s1.frames_out = old.i2s1.frames_out;   // keep the captured audio continuous
         if deep_sleep_wake { self.lose_powered_down_memory(psram_lost); }
         self.mmu = [MMU_INVALID; MMU_ENTRIES];
+        self.pms_reset();
         self.invalidate_tlb();
         self.reset_approximate_cache();
         self.attach_board_devices();

@@ -1,6 +1,7 @@
 pub mod board;
 pub mod bus;
 pub mod periph;
+pub mod pms;
 pub mod i2c;
 pub mod soc;
 mod sleep;

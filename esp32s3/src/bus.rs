@@ -106,6 +106,12 @@ pub struct SocBus {
     cache_resource: CacheResource,
     pub(crate) fetch_cache: xtensa_lx7::state::SharedFetchCache,
     board_edges: bool,
+    /// The core whose accesses the bus is serving (`Soc::select_core`): PMS monitors, RTC FAST
+    /// permissions and interrupt lines are per core.
+    pub(crate) core: usize,
+    /// PMS restricts some access (`Pms::unrestricted` is false): published TLB entries may then be
+    /// narrower than their region, or missing, so raw lookups must walk the map.
+    pms_narrow: bool,
 }
 
 /// One shared external resource, occupied only by priced fills/writebacks.
@@ -158,7 +164,7 @@ impl SocBus {
             ble: Default::default(),
             sram: vec![0; SRAM_SIZE], irom: vec![0; (IROM_MASK_HIGH - IROM_MASK_LOW) as usize], drom: vec![0; (DROM_MASK_HIGH - DROM_MASK_LOW) as usize],
             rtc_fast: vec![0; 8192], rtc_slow: vec![0; 8192], flash: vec![0xff; flash_size], psram: vec![0; psram_size],
-            mmu: [MMU_INVALID; MMU_ENTRIES], periph: Peripherals::new(mac), board: Box::new(crate::board::Atech14::new()), uart_pins: false, cycles: 0, last_fault: None, spi2_dma_fault: None, irq_dirty: false, ena_latency: Default::default(), gpio_events: None, deep_sleep_wakes: 0, debug: Default::default(), board_edges: true,
+            mmu: [MMU_INVALID; MMU_ENTRIES], periph: Peripherals::new(mac), board: Box::new(crate::board::Atech14::new()), uart_pins: false, cycles: 0, last_fault: None, spi2_dma_fault: None, irq_dirty: false, ena_latency: Default::default(), gpio_events: None, deep_sleep_wakes: 0, debug: Default::default(), board_edges: true, core: 0, pms_narrow: false,
             spi2_timing: false, spi2_scheduled: None, spi2_pins: None, spi3_dma_fault: None, spi3_pins: None,
             tlb: vec![TlbEntry::EMPTY; TLB_SIZE], page_ver: Vec::new(), ver_base: [0; 7], flash_epoch: BUS_EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32, code_blk: Vec::new(), tick_pending: 0, tick_budget: 0, defer_mmio: false, mmio_deferred: false, vq_violations: 0,
             approximate_cache: None, approximate_cache_pending: 0, approximate_cache_fast_internal: false, approximate_cache_inline: false,
@@ -376,15 +382,55 @@ impl SocBus {
                     SRC_DROM => &mut self.drom, SRC_RTC_FAST => &mut self.rtc_fast, _ => &mut self.rtc_slow }
     }
 
-    /// The mapping covering `addr`, from the TLB or by walking the address map.
+    /// The mapping covering `addr`, from the TLB or by walking the address map, with the region's
+    /// own extent and writability: what DMA, loaders and bulk copies see, without CPU permissions.
     #[inline(always)]
     fn lookup(&mut self, addr: u32) -> Option<TlbEntry> {
         let e = self.tlb[tlb_idx(addr)];
-        if addr >= e.lo && addr < e.hi { Some(e) } else { self.tlb_fill(addr) }
+        if addr >= e.lo && addr < e.hi && !self.pms_narrow { Some(e) } else { self.tlb_fill(addr) }
     }
 
-    /// Walk the address map for the 64 KiB page holding `addr` and remember it.
+    /// The published (CPU-view) mapping covering `addr`, if any: every CPU load and fetch there
+    /// is allowed, and a store too when `writable` is set.
+    #[inline(always)]
+    fn tlb_hit(&self, addr: u32) -> Option<TlbEntry> {
+        let e = self.tlb[tlb_idx(addr)];
+        (addr >= e.lo && addr < e.hi).then_some(e)
+    }
+
+    /// Walk the address map for the 64 KiB page holding `addr`; publish its CPU view and return
+    /// the region's own mapping. Under restrictive PMS the published entry covers only the part
+    /// of the page with uniform rights (`Pms::window`), with stores refused where they are, and
+    /// nothing is published where loads or fetches are refused or over a restricted RTC FAST,
+    /// whose lines are finer than the version pages.
     fn tlb_fill(&mut self, addr: u32) -> Option<TlbEntry> {
+        let e = self.tlb_walk(addr)?;
+        let publish = if !self.pms_narrow { Some(e) } else if e.src as u8 == SRC_RTC_FAST { None } else {
+            let (lo, hi, perm) = self.periph.pms.window(addr, e.lo, e.hi);
+            (perm.r && perm.x && lo < hi).then(|| self.narrowed(e, lo, hi, e.writable != 0 && perm.w))
+        };
+        // Do not publish external mappings to generated loads/stores while pricing cache accesses.
+        // Returning the mapping still lets the slow accessor perform this one access.
+        if let Some(p) = publish {
+            if !(self.approximate_cache.is_some() && self.approximate_cache_fast_internal && !self.approximate_cache_inline
+                && matches!(p.src as u8, SRC_FLASH | SRC_PSRAM)) {
+                self.tlb[tlb_idx(addr)] = p;
+            }
+        }
+        Some(e)
+    }
+
+    /// `e` cut to `[lo, hi)` (256-byte aligned, inside `e`), writable only if `writable`.
+    fn narrowed(&self, e: TlbEntry, lo: u32, hi: u32, writable: bool) -> TlbEntry {
+        let mut n = TlbEntry { lo, hi, off: e.off + (lo - e.lo), writable: writable as u16, ..e };
+        n.vbase = self.ver_base[n.src as usize] + (n.off as usize >> VPAGE_SHIFT) as u32;
+        n.code = (self.blk_watched(n.vbase) || self.blk_watched(n.vbase + ((n.hi - n.lo - 1) >> VPAGE_SHIFT))) as u16;
+        n.base = e.base.wrapping_add((lo - e.lo) as usize);
+        n.with_span()
+    }
+
+    /// The region mapping for the 64 KiB page holding `addr`, by walking the address map.
+    fn tlb_walk(&mut self, addr: u32) -> Option<TlbEntry> {
         let page = addr & !0xffff;
         let region = |lo: u32, hi: u32, src: u8, w: bool| -> TlbEntry {
             let lo_ = page.max(lo); let hi_ = (page + 0x10000).min(hi);
@@ -416,14 +462,7 @@ impl SocBus {
         // EX173: generated probes test `addr - lo` against this span, and derive an access's
         // alignment from the same difference, so every mapping starts 16-byte aligned.
         debug_assert_eq!(e.lo % 16, 0);
-        let e = e.with_span();
-        // Do not publish external mappings to generated loads/stores while pricing cache accesses.
-        // Returning the mapping still lets the slow accessor perform this one access.
-        if !(self.approximate_cache.is_some() && self.approximate_cache_fast_internal && !self.approximate_cache_inline
-            && matches!(e.src as u8, SRC_FLASH | SRC_PSRAM)) {
-            self.tlb[tlb_idx(addr)] = e;
-        }
-        Some(e)
+        Some(e.with_span())
     }
 
     /// Record that `len` bytes at `off` of the page group starting at `vbase` changed. An
@@ -553,6 +592,7 @@ impl SocBus {
             self.spi3_pins = self.board.uses_spi_pins().then(|| self.periph.spi3_pins());
         }
         self.periph.write32(a, v);
+        if a & !0xfff == PERIPH_BASE + 0xc1_000 && self.periph.pms.take_config_changed() { self.pms_reconfigured(); }
         if matches!(a & !0xfff, 0x6000_4000 | 0x6000_9000) && self.board.uses_gpio_waveform() {
             self.board.gpio_waveform_at(self.cycles, esp_soc::pins::ChipPins::S3.routes(&self.periph.gpio, &self.periph.io_mux));
         }
@@ -720,17 +760,18 @@ impl SocBus {
     fn read8_access<const CPU: bool>(&mut self, addr: u32) -> Result<u8, Fault> {
         if Self::radio_narrow(addr) { return Ok((self.periph_read(addr & !3) >> (8 * (addr & 3))) as u8); }
         if Self::is_periph(addr) { self.last_fault = Some((addr, false)); return Err(Fault::Prohibited); }
-        let Some(e) = self.lookup(addr) else { self.last_fault = Some((addr, false)); return Err(Fault::Unmapped) };
-        if CPU { self.price_cached_data(e, addr, 1, false); }
-        Ok(self.buf(e.src as u8)[e.off as usize + (addr - e.lo) as usize])
+        match self.data_target::<CPU>(addr, 1, false)? {
+            Target::Mem(e) => { if CPU { self.price_cached_data(e, addr, 1, false); } Ok(self.buf(e.src as u8)[e.off as usize + (addr - e.lo) as usize]) }
+            Target::Refused => Ok(0),
+        }
     }
     fn read16_access<const CPU: bool>(&mut self, addr: u32) -> Result<u16, Fault> {
         if Self::radio_narrow(addr) && addr & 1 == 0 { return Ok((self.periph_read(addr & !3) >> (8 * (addr & 2))) as u16); }
         if Self::is_periph(addr) { self.last_fault = Some((addr, false)); return Err(Fault::Prohibited); }
-        match self.lookup(addr) {
-            Some(e) if e.hi - addr >= 2 => { if CPU { self.price_cached_data(e, addr, 2, false); } let o = e.off as usize + (addr - e.lo) as usize; Ok(u16::from_le_bytes(self.buf(e.src as u8)[o..o + 2].try_into().unwrap())) }
-            Some(_) => Ok(u16::from_le_bytes([self.read8_access::<CPU>(addr)?, self.read8_access::<CPU>(addr + 1)?])),       // straddles a page
-            None => { self.last_fault = Some((addr, false)); Err(Fault::Unmapped) }
+        match self.data_target::<CPU>(addr, 2, false)? {
+            Target::Mem(e) if e.hi - addr >= 2 => { if CPU { self.price_cached_data(e, addr, 2, false); } let o = e.off as usize + (addr - e.lo) as usize; Ok(u16::from_le_bytes(self.buf(e.src as u8)[o..o + 2].try_into().unwrap())) }
+            Target::Mem(_) => Ok(u16::from_le_bytes([self.read8_access::<CPU>(addr)?, self.read8_access::<CPU>(addr + 1)?])),       // straddles a mapping
+            Target::Refused => Ok(0),
         }
     }
     fn read32_access<const CPU: bool>(&mut self, addr: u32) -> Result<u32, Fault> {
@@ -738,10 +779,10 @@ impl SocBus {
             if addr & 3 != 0 { self.last_fault = Some((addr, false)); return Err(Fault::Misaligned); }
             return Ok(self.periph_read(addr));
         }
-        match self.lookup(addr) {
-            Some(e) if e.hi - addr >= 4 => { if CPU { self.price_cached_data(e, addr, 4, false); } let o = e.off as usize + (addr - e.lo) as usize; Ok(u32::from_le_bytes(self.buf(e.src as u8)[o..o + 4].try_into().unwrap())) }
-            Some(_) => Ok(u32::from_le_bytes([self.read8_access::<CPU>(addr)?, self.read8_access::<CPU>(addr + 1)?, self.read8_access::<CPU>(addr + 2)?, self.read8_access::<CPU>(addr + 3)?])),
-            None => { self.last_fault = Some((addr, false)); Err(Fault::Unmapped) }
+        match self.data_target::<CPU>(addr, 4, false)? {
+            Target::Mem(e) if e.hi - addr >= 4 => { if CPU { self.price_cached_data(e, addr, 4, false); } let o = e.off as usize + (addr - e.lo) as usize; Ok(u32::from_le_bytes(self.buf(e.src as u8)[o..o + 4].try_into().unwrap())) }
+            Target::Mem(_) => Ok(u32::from_le_bytes([self.read8_access::<CPU>(addr)?, self.read8_access::<CPU>(addr + 1)?, self.read8_access::<CPU>(addr + 2)?, self.read8_access::<CPU>(addr + 3)?])),
+            Target::Refused => Ok(0),
         }
     }
     fn write8_access<const CPU: bool>(&mut self, addr: u32, v: u8) -> Result<(), Fault> {
@@ -756,9 +797,9 @@ impl SocBus {
             return Ok(());
         }
         if Self::is_periph(addr) { self.last_fault = Some((addr, true)); return Err(Fault::Prohibited); }
-        match self.lookup(addr) {
-            Some(e) if e.writable != 0 => { if CPU { self.price_cached_data(e, addr, 1, true); } let rel = (addr - e.lo) as usize; self.buf_mut(e.src as u8)[e.off as usize + rel] = v; if e.code != 0 { self.bump(e.vbase, rel, 1); } Ok(()) }
-            _ => { self.last_fault = Some((addr, true)); Err(Fault::Prohibited) }
+        match self.data_target::<CPU>(addr, 1, true)? {
+            Target::Mem(e) => { if CPU { self.price_cached_data(e, addr, 1, true); } let rel = (addr - e.lo) as usize; self.buf_mut(e.src as u8)[e.off as usize + rel] = v; if e.code != 0 { self.bump(e.vbase, rel, 1); } Ok(()) }
+            Target::Refused => Ok(()),
         }
     }
     fn write16_access<const CPU: bool>(&mut self, addr: u32, v: u16) -> Result<(), Fault> {
@@ -769,10 +810,10 @@ impl SocBus {
             return Ok(());
         }
         if Self::is_periph(addr) { self.last_fault = Some((addr, true)); return Err(Fault::Prohibited); }
-        match self.lookup(addr) {
-            Some(e) if e.writable != 0 && e.hi - addr >= 2 => { if CPU { self.price_cached_data(e, addr, 2, true); } let rel = (addr - e.lo) as usize; let o = e.off as usize + rel; self.buf_mut(e.src as u8)[o..o + 2].copy_from_slice(&v.to_le_bytes()); if e.code != 0 { self.bump(e.vbase, rel, 2); } Ok(()) }
-            Some(e) if e.writable != 0 => { let b = v.to_le_bytes(); self.write8_access::<CPU>(addr, b[0])?; self.write8_access::<CPU>(addr + 1, b[1]) }
-            _ => { self.last_fault = Some((addr, true)); Err(Fault::Prohibited) }
+        match self.data_target::<CPU>(addr, 2, true)? {
+            Target::Mem(e) if e.hi - addr >= 2 => { if CPU { self.price_cached_data(e, addr, 2, true); } let rel = (addr - e.lo) as usize; let o = e.off as usize + rel; self.buf_mut(e.src as u8)[o..o + 2].copy_from_slice(&v.to_le_bytes()); if e.code != 0 { self.bump(e.vbase, rel, 2); } Ok(()) }
+            Target::Mem(_) => { let b = v.to_le_bytes(); self.write8_access::<CPU>(addr, b[0])?; self.write8_access::<CPU>(addr + 1, b[1]) }
+            Target::Refused => Ok(()),
         }
     }
     fn write32_access<const CPU: bool>(&mut self, addr: u32, v: u32) -> Result<(), Fault> {
@@ -780,42 +821,155 @@ impl SocBus {
             if addr & 3 != 0 { self.last_fault = Some((addr, true)); return Err(Fault::Misaligned); }
             self.periph_write(addr, v); return Ok(());
         }
-        match self.lookup(addr) {
-            Some(e) if e.writable != 0 && e.hi - addr >= 4 => { if CPU { self.price_cached_data(e, addr, 4, true); } let rel = (addr - e.lo) as usize; let o = e.off as usize + rel; self.buf_mut(e.src as u8)[o..o + 4].copy_from_slice(&v.to_le_bytes()); if e.code != 0 { self.bump(e.vbase, rel, 4); } Ok(()) }
-            Some(e) if e.writable != 0 => { let b = v.to_le_bytes(); for i in 0..4 { self.write8_access::<CPU>(addr + i, b[i as usize])?; } Ok(()) }
-            _ => { self.last_fault = Some((addr, true)); Err(Fault::Prohibited) }
+        match self.data_target::<CPU>(addr, 4, true)? {
+            Target::Mem(e) if e.hi - addr >= 4 => { if CPU { self.price_cached_data(e, addr, 4, true); } let rel = (addr - e.lo) as usize; let o = e.off as usize + rel; self.buf_mut(e.src as u8)[o..o + 4].copy_from_slice(&v.to_le_bytes()); if e.code != 0 { self.bump(e.vbase, rel, 4); } Ok(()) }
+            Target::Mem(_) => { let b = v.to_le_bytes(); for i in 0..4 { self.write8_access::<CPU>(addr + i, b[i as usize])?; } Ok(()) }
+            Target::Refused => Ok(()),
+        }
+    }
+
+    /// Where a data access goes: a published mapping when the TLB vouches for it, else the slow
+    /// path, which applies the CPU's permission control (`CPU`) and the S3's refused-access
+    /// behaviour. A store's mapping is always writable.
+    #[inline(always)]
+    fn data_target<const CPU: bool>(&mut self, addr: u32, width: u32, store: bool) -> Result<Target, Fault> {
+        if let Some(e) = self.tlb_hit(addr) { if !store || e.writable != 0 { return Ok(Target::Mem(e)); } }
+        self.data_target_slow::<CPU>(addr, width, store)
+    }
+    #[inline(never)]
+    fn data_target_slow<const CPU: bool>(&mut self, addr: u32, width: u32, store: bool) -> Result<Target, Fault> {
+        let Some(e) = self.tlb_fill(addr) else {
+            if CPU { if let Some(t) = self.cpu_unmapped(addr) { return Ok(t); } }
+            self.last_fault = Some((addr, store));
+            return Err(if store { Fault::Prohibited } else { Fault::Unmapped });
+        };
+        if store && e.writable == 0 { self.last_fault = Some((addr, true)); return Err(Fault::Prohibited); }
+        if !CPU { return Ok(Target::Mem(e)); }
+        let kind = if store { Kind::Store } else { Kind::Load };
+        match self.periph.pms.check(addr, width, kind, self.core) {
+            Verdict::Allowed => Ok(Target::Mem(e)),
+            verdict => {
+                self.irq_dirty = true;   // a monitor may have recorded the access
+                match verdict {
+                    Verdict::Held => Err(Fault::Held),
+                    Verdict::Stalled => Err(Fault::Stalled),
+                    Verdict::Unmodelled(what) => { self.periph.misc.unmodelled("pms", what, "the access completes"); Ok(Target::Mem(e)) }
+                    _ => Ok(Target::Refused),
+                }
+            }
+        }
+    }
+
+    /// A CPU access where the address map has no memory that the S3 completes anyway (measured
+    /// on the watch): the reserved gap reads 0 and ignores writes; an invalid MMU entry of the
+    /// data bus reads 0, ignores writes and raises the cache's MMU_ENTRY_FAULT. The interrupt's
+    /// latency is not modelled (it is raised at once).
+    fn cpu_unmapped(&mut self, addr: u32) -> Option<Target> {
+        if RESERVED_GAP.contains(&addr) { return Some(Target::Refused); }
+        if (DBUS_LOW..DBUS_HIGH).contains(&addr) && self.mmu[((addr & 0x1FF_FFFF) >> 16) as usize] & MMU_INVALID != 0 {
+            self.periph.extmem.raise_illegal(crate::periph::EXTMEM_MMU_ENTRY_FAULT);
+            self.irq_dirty = true;
+            return Some(Target::Refused);
+        }
+        None
+    }
+
+    /// An 8- or 16-bit CPU access to the instruction RAM window raises LoadStoreError before any
+    /// permission check (measured: no PMS record).
+    #[inline(always)]
+    fn narrow_fault(&mut self, addr: u32, store: bool) -> Option<Fault> {
+        if !INSTRAM.contains(&addr) { return None; }
+        self.last_fault = Some((addr, store));
+        Some(Fault::LoadStoreError)
+    }
+
+    /// The instruction fetch's mapping when the TLB has none: the permission control decides.
+    #[inline(never)]
+    fn fetch_target(&mut self, pc: u32) -> Result<TlbEntry, Fault> {
+        let Some(e) = self.tlb_fill(pc) else { self.last_fault = Some((pc, false)); return Err(Fault::Unmapped) };
+        match self.periph.pms.check(pc, 4, Kind::Fetch, self.core) {
+            Verdict::Allowed => Ok(e),
+            Verdict::Unmodelled(what) => { self.periph.misc.unmodelled("pms", what, "the fetch completes"); Ok(e) }
+            verdict => { self.irq_dirty = true; Err(if verdict == Verdict::Held { Fault::Held } else { Fault::Blocked }) }
+        }
+    }
+    /// Four instruction bytes at `pc` through `e`; what physical memory has past its end, zero beyond.
+    fn entry_bytes(&self, e: TlbEntry, pc: u32) -> [u8; 4] {
+        let o = e.off as usize + (pc - e.lo) as usize;
+        let b = self.buf(e.src as u8);
+        if let Some(&[b0, b1, b2, b3]) = b.get(o..o + 4) { return [b0, b1, b2, b3]; }
+        let mut r = [0u8; 4];
+        for (i, byte) in r.iter_mut().enumerate() { if let Some(x) = b.get(o + i) { *byte = *x; } }
+        r
+    }
+
+    /// Apply permission registers written behind the bus's back (`Peripherals::init_regs`).
+    pub fn pms_sync(&mut self) { if self.periph.pms.take_config_changed() { self.pms_reconfigured(); } }
+
+    /// The permission control is back at its reset values (a new `Peripherals`).
+    pub(crate) fn pms_reset(&mut self) { self.pms_narrow = false; }
+
+    /// Permissions or split lines changed: drop every published mapping and move the versions of
+    /// all memory PMS governs, so decoded code is fetched, and checked, again.
+    fn pms_reconfigured(&mut self) {
+        self.pms_narrow = !self.periph.pms.unrestricted();
+        for e in self.tlb.iter_mut() { *e = TlbEntry::EMPTY; }
+        for src in [SRC_SRAM, SRC_IROM, SRC_DROM, SRC_RTC_FAST] {
+            let (first, end) = (self.ver_base[src as usize] as usize, self.ver_base[src as usize + 1] as usize);
+            for v in &mut self.page_ver[first..end] { *v = v.wrapping_add(1); }
+            if end > first { self.touched(first, end - 1); }
         }
     }
 }
 
+/// What a data access resolved to: memory, or a refusal the S3 completes without an exception
+/// (a load reads 0, a store is dropped).
+enum Target { Mem(TlbEntry), Refused }
+use crate::pms::{Kind, Verdict};
+/// The LX7's instruction RAM window (IDF v5.5.4 `xtensa/esp32s3/include/xtensa/config/core-isa.h`,
+/// XCHAL_INSTRAM0_VADDR 0x40000000, XCHAL_INSTRAM0_SIZE 64 MiB).
+const INSTRAM: std::ops::Range<u32> = 0x4000_0000..0x4400_0000;
+/// The reserved data-bus gap between internal SRAM and the mask ROM's data view.
+const RESERVED_GAP: std::ops::Range<u32> = DRAM_HIGH..DROM_MASK_LOW;
+
 impl Bus for SocBus {
     #[inline]
-    fn read8(&mut self, addr: u32) -> Result<u8, Fault> { self.read8_access::<true>(addr) }
+    fn read8(&mut self, addr: u32) -> Result<u8, Fault> { if let Some(f) = self.narrow_fault(addr, false) { return Err(f); } self.read8_access::<true>(addr) }
     fn read8_unpriced(&mut self, addr: u32) -> Result<u8, Fault> { self.read8_access::<false>(addr) }
     #[inline]
-    fn read16(&mut self, addr: u32) -> Result<u16, Fault> { self.read16_access::<true>(addr) }
+    fn read16(&mut self, addr: u32) -> Result<u16, Fault> { if let Some(f) = self.narrow_fault(addr, false) { return Err(f); } self.read16_access::<true>(addr) }
     fn read16_unpriced(&mut self, addr: u32) -> Result<u16, Fault> { self.read16_access::<false>(addr) }
     #[inline]
     fn read32(&mut self, addr: u32) -> Result<u32, Fault> { self.read32_access::<true>(addr) }
     fn read32_unpriced(&mut self, addr: u32) -> Result<u32, Fault> { self.read32_access::<false>(addr) }
     #[inline]
-    fn write8(&mut self, addr: u32, v: u8) -> Result<(), Fault> { self.write8_access::<true>(addr, v) }
+    fn write8(&mut self, addr: u32, v: u8) -> Result<(), Fault> { if let Some(f) = self.narrow_fault(addr, true) { return Err(f); } self.write8_access::<true>(addr, v) }
     fn write8_unpriced(&mut self, addr: u32, v: u8) -> Result<(), Fault> { self.write8_access::<false>(addr, v) }
     #[inline]
-    fn write16(&mut self, addr: u32, v: u16) -> Result<(), Fault> { self.write16_access::<true>(addr, v) }
+    fn write16(&mut self, addr: u32, v: u16) -> Result<(), Fault> { if let Some(f) = self.narrow_fault(addr, true) { return Err(f); } self.write16_access::<true>(addr, v) }
     fn write16_unpriced(&mut self, addr: u32, v: u16) -> Result<(), Fault> { self.write16_access::<false>(addr, v) }
     #[inline]
     fn write32(&mut self, addr: u32, v: u32) -> Result<(), Fault> { self.write32_access::<true>(addr, v) }
     fn write32_unpriced(&mut self, addr: u32, v: u32) -> Result<(), Fault> { self.write32_access::<false>(addr, v) }
     fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> {
-        let Some(e) = self.lookup(pc) else { self.last_fault = Some((pc, false)); return Err(Fault::Unmapped) };
-        let o = e.off as usize + (pc - e.lo) as usize;
-        let b = self.buf(e.src as u8);
-        if let Some(w) = b.get(o..o + 4) { return Ok(w.try_into().unwrap()); }
-        // last bytes of a buffer (or of a mapped page): what physical memory has, zero beyond
-        let mut r = [0u8; 4];
-        for (i, byte) in r.iter_mut().enumerate() { if let Some(x) = b.get(o + i) { *byte = *x; } }
-        Ok(r)
+        let e = match self.tlb_hit(pc) { Some(e) => e, None => self.fetch_target(pc)? };
+        Ok(self.entry_bytes(e, pc))
+    }
+    /// `fetch` without its records: `None` where the fetch would fault or PMS would refuse it.
+    fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> {
+        let e = match self.tlb_hit(pc) {
+            Some(e) => e,
+            None => { let e = self.tlb_fill(pc)?; if !self.periph.pms.allows(pc, Kind::Fetch, self.core) { return None; } e }
+        };
+        Some(self.entry_bytes(e, pc))
+    }
+    /// The selected core's lines from the current source levels (a PMS monitor that just
+    /// recorded is among them).
+    fn interrupt_lines(&mut self) -> Option<u32> { Some(self.periph.cpu_lines(self.core)) }
+    /// The IRAM0 monitor of the running core is the only one whose CLR stalls an access.
+    fn stall_lines(&mut self) -> u32 { self.periph.pms_stall_lines(self.core) }
+    fn unhandled_fault(&mut self, fault: Fault, addr: u32, pc: u32) {
+        self.periph.misc.unmodelled("pms", format!("{fault:?} access at {addr:#010x} (pc {pc:#010x}) in a case with no measured response (generated code, or a stall on a disabled interrupt)"), "the core answers it its own way");
     }
     #[inline(always)]
     fn page_versions(&self) -> &[u32] { &self.page_ver }
@@ -835,7 +989,9 @@ impl Bus for SocBus {
         // Only a range inside one mapped entry with no peripheral behind it: exactly what the
         // per-word reads would return, without their per-word lookups or fault reporting.
         if Self::is_periph(addr) { return false; }
-        let Some(e) = self.lookup(addr) else { return false };
+        // Only where the CPU view vouches for loads (a published mapping); the per-word reads
+        // apply permissions. A refill publishes only a range PMS allows.
+        let Some(e) = self.tlb_hit(addr).or_else(|| { self.tlb_fill(addr)?; self.tlb_hit(addr) }) else { return false };
         // Packed PIE falls back to its four word reads when external-cache timing
         // is enabled, so fills, hits and queued service are accounted for normally.
         if self.approximate_cache.is_some() && matches!(e.src as u8, SRC_FLASH | SRC_PSRAM) { return false; }
@@ -1020,6 +1176,10 @@ mod gp_spi_board_tests;
 #[cfg(test)]
 #[path = "bus/dma_tests.rs"]
 mod dma_tests;
+
+#[cfg(test)]
+#[path = "bus/pms_tests.rs"]
+mod pms_tests;
 
 #[cfg(test)]
 #[path = "bus/memory_origin_tests.rs"]

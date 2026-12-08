@@ -87,7 +87,7 @@ fn gdma_copies_memory_to_memory_when_mem_trans_en_is_set() {
     assert_eq!(bus.read32(GDMA + 0x28).unwrap(), in1);                  // IN_SUC_EOF_DES_ADDR
 }
 
-/// Bulk reads (PIE 128-bit loads) return exactly what per-byte reads do, or decline: swept over
+/// Bulk reads (PIE 128-bit loads) return exactly what per-word reads do, or decline: swept over
 /// SRAM, its instruction-bus alias, 256-byte and entry edges, unmapped flash and peripherals.
 #[test]
 fn read_bulk_matches_per_byte_reads_or_declines() {
@@ -100,7 +100,10 @@ fn read_bulk_matches_per_byte_reads_or_declines() {
             let mut out = [0u8; 16];
             if emu_core::Bus::read_bulk(&mut bus, addr, &mut out) {
                 served += 1;
-                for (i, b) in out.iter().enumerate() { assert_eq!(bus.read8(addr + i as u32).ok(), Some(*b), "{addr:#x}+{i}"); }
+                // Words, not bytes: a byte load from the instruction-bus alias is a LoadStoreError.
+                for (i, w) in out.chunks(4).enumerate() {
+                    assert_eq!(bus.read32(addr + 4 * i as u32).ok(), Some(u32::from_le_bytes(w.try_into().unwrap())), "{addr:#x}+{i}");
+                }
             }
         }
     }

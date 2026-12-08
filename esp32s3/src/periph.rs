@@ -38,6 +38,7 @@ pub const SRC_TG0_WDT: usize = 52;
 pub const SRC_TG1_T0: usize = 53;
 pub const SRC_TG1_T1: usize = 54;
 pub const SRC_TG1_WDT: usize = 55;
+use crate::pms::SRC_PMS as PMS_SOURCES;
 pub const SRC_SYSTIMER_T0: usize = 57;
 pub const SRC_SYSTIMER_T1: usize = 58;
 pub const SRC_SYSTIMER_T2: usize = 59;
@@ -207,14 +208,30 @@ impl LcdCam {
 }
 
 // ------------------------------------------------------------------ EXTMEM (cache controller; MMU table lives in the bus)
-pub struct Extmem { pub ram: RegRam }
+/// CACHE_ILG_INT_ENA/CLR/ST (IDF v5.5.4 `soc/extmem_reg.h`): the cache's illegal-access
+/// interrupt. Only MMU_ENTRY_FAULT (bit 5) is ever raised here, by a CPU access through an
+/// invalid MMU entry of the data bus (`SocBus`, measured on the watch); ST is raw, the interrupt
+/// (source 56, CACHE_IA) is ST & ENA, and CLR (write-only) clears ST bits.
+const EXTMEM_ILG_ENA: u32 = 0xdc;
+const EXTMEM_ILG_CLR: u32 = 0xe0;
+const EXTMEM_ILG_ST: u32 = 0xe4;
+pub const EXTMEM_MMU_ENTRY_FAULT: u32 = 1 << 5;
+pub const SRC_CACHE_IA: usize = 56;
+
+pub struct Extmem { pub ram: RegRam, ilg_st: u32 }
 impl Default for Extmem { fn default() -> Self { Self::new() } }
 
 impl Extmem {
-    pub fn new() -> Self { Extmem { ram: RegRam::new() } }
+    pub fn new() -> Self { Extmem { ram: RegRam::new(), ilg_st: 0 } }
+    /// Raise illegal-access status bits.
+    pub fn raise_illegal(&mut self, bits: u32) { self.ilg_st |= bits; }
+    /// The CACHE_IA interrupt source: a raised status bit that is enabled.
+    pub fn irq(&self) -> bool { self.ilg_st & self.ram.read(EXTMEM_ILG_ENA) != 0 }
     pub fn read(&self, off: u32) -> u32 {
         let v = self.ram.read(off);
         match off {
+            EXTMEM_ILG_CLR => 0,
+            EXTMEM_ILG_ST => self.ilg_st,
             0x28 => v | (1 << 3),                 // DCACHE_SYNC_CTRL: SYNC_DONE
             0x88 => v | (1 << 1),                 // ICACHE_SYNC_CTRL: SYNC_DONE
             0x40 | 0x94 => v | (1 << 1),          // *CACHE_PRELOAD_CTRL: PRELOAD_DONE
@@ -227,7 +244,13 @@ impl Extmem {
             _ => v,
         }
     }
-    pub fn write(&mut self, off: u32, v: u32) { self.ram.write(off, v); }
+    pub fn write(&mut self, off: u32, v: u32) {
+        match off {
+            EXTMEM_ILG_CLR => self.ilg_st &= !v,
+            EXTMEM_ILG_ST => {}
+            _ => self.ram.write(off, v),
+        }
+    }
 }
 
 // ------------------------------------------------------------------ WDEV (radio) block: only the hardware RNG register matters to us
@@ -286,6 +309,12 @@ impl Device for LcdCam {
 impl Device for Extmem {
     fn read(&mut self, off: u32) -> u32 { Extmem::read(self, off) }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { Extmem::write(self, off, v); WriteEffect::NONE }
+    fn irq_sources(&self) -> u64 { self.irq() as u64 }
+}
+impl Device for crate::pms::Pms {
+    fn read(&mut self, off: u32) -> u32 { crate::pms::Pms::read(self, off) }
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect { crate::pms::Pms::write(self, off, v); WriteEffect::NONE }
+    fn irq_sources(&self) -> u64 { crate::pms::Pms::irq_sources(self) }
 }
 impl Device for Wdev {
     fn read(&mut self, off: u32) -> u32 { Wdev::read(self, off) }
@@ -323,6 +352,7 @@ pub struct Peripherals {
     pub efuse: Efuse,
     pub system: SystemRegs,
     pub extmem: Extmem,
+    pub pms: crate::pms::Pms,
     pub spi0: SpiMem,
     pub spi1: SpiMem,
     pub i2c: [crate::i2c::I2c; 2],
@@ -377,7 +407,15 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), 
     0x08 "RTC" (rtc) => [];
     0x07 "EFUSE" (efuse) => [];
     0xc0 "SYSTEM" (system) => [SRC_FROM_CPU0, SRC_FROM_CPU0 + 1, SRC_FROM_CPU0 + 2, SRC_FROM_CPU0 + 3];
-    0xc4 "EXTMEM" (extmem) => [];
+    0xc4 "EXTMEM" (extmem) => [SRC_CACHE_IA];
+    // SENSITIVE: only the CPU permission control (`pms::DECODED`); the other offsets are not modelled.
+    0xc1 "SENSITIVE" (pms) @ 0xc0..=0x120 => [PMS_SOURCES[0][0], PMS_SOURCES[0][1], PMS_SOURCES[0][2], PMS_SOURCES[1][0], PMS_SOURCES[1][1], PMS_SOURCES[1][2]];
+    0xc1 "SENSITIVE" alias (pms) @ 0x124..=0x124 => [];
+    0xc1 "SENSITIVE" alias (pms) @ 0x148..=0x14c => [];
+    0xc1 "SENSITIVE" alias (pms) @ 0x19c..=0x1a8 => [];
+    0xc1 "SENSITIVE" alias (pms) @ 0x1d0..=0x1d0 => [];
+    0xc1 "SENSITIVE" alias (pms) @ 0x1f4..=0x1f8 => [];
+    0xc1 "SENSITIVE" alias (pms) @ 0x248..=0x254 => [];
     0x09 "IO_MUX" (io_mux) => [];
     0x02 "SPI1" (spi1) => [];
     0x03 "SPI0" (spi0) => [];
@@ -440,7 +478,7 @@ impl Peripherals {
         Peripherals {
             usb: UsbSerialJtag::new(CPU_HZ), uart: [Uart::new(UartLayout::S3), Uart::new(UartLayout::S3), Uart::new(UartLayout::S3)], systimer: Systimer::new(),
             timg: [TimerGroup::with_mwdt(0), TimerGroup::with_mwdt(1)], intmatrix: IntMatrix::new(), gpio: Gpio::new(), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: Self::new_rtc(),
-            efuse: Efuse::new(mac), system: SystemRegs::new(0x30), extmem: Extmem::new(), spi0: SpiMem::new(false), spi1: SpiMem::new(true),
+            efuse: Efuse::new(mac), system: SystemRegs::new(0x30), extmem: Extmem::new(), pms: crate::pms::Pms::new(), spi0: SpiMem::new(false), spi1: SpiMem::new(true),
             i2c: [crate::i2c::I2c::new(), crate::i2c::I2c::new()], lcd_cam: LcdCam::new(), spi2: GpSpi::new().diverting_dma_rx(), spi3: GpSpi::with_host(3).diverting_dma_rx(), pcnt: Pcnt::new(), wifi: WifiMac::new(CPU_HZ), fe: FeIq { word: 0 },
             aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ),
             io_mux: RegRam::new(), misc: Misc::new(), fake_reads: std::env::var("ESP_EMU_FAKE_READ").ok().map(|v| v.split(',').filter_map(|e| { let mut p = e.split(':'); let a = u32::from_str_radix(p.next()?.trim_start_matches("0x"), 16).ok()?; let o = u32::from_str_radix(p.next().unwrap_or("0").trim_start_matches("0x"), 16).ok()?; let m = u32::from_str_radix(p.next().unwrap_or("ffffffff").trim_start_matches("0x"), 16).ok()?; Some((a, (o, m))) }).collect()).unwrap_or_default(),
@@ -526,6 +564,7 @@ impl Peripherals {
             0x02 => { if off == 0 || (0x58..=0x94).contains(&off) { return false; } self.spi1.regs.write(off, v) }
             0x03 => { if off == 0 { return false; } self.spi0.regs.write(off, v) }
             0x0e => self.i2c_mst.ram.write(off, v),
+            0xc1 if crate::pms::DECODED.iter().any(|&(lo, hi)| (lo..=hi).contains(&off)) => self.pms.write(off, v),
             0x26 | 0xc1 => self.misc.generic.entry(block).or_default().write(off, v),
             _ => return false,
         }
@@ -610,6 +649,13 @@ impl Peripherals {
             }
         }
         (l0, l1)
+    }
+
+    /// The line `core`'s IRAM0 PMS monitor drives through the interrupt matrix (0 if unrouted):
+    /// what a load stalled by that monitor waits to raise.
+    pub fn pms_stall_lines(&self, core: usize) -> u32 {
+        let n = self.intmatrix.map[core][PMS_SOURCES[core][0]];
+        if n < 32 { 1 << n } else { 0 }
     }
 
     /// CPU interrupt lines for `core` (bit n = Xtensa interrupt n) after the interrupt matrix.
