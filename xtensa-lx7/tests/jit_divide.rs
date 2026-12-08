@@ -33,6 +33,7 @@ impl Bus for CodeBus {
     fn write16(&mut self, _: u32, _: u16) -> Result<(), Fault> { Err(Fault::Unmapped) }
     fn write32(&mut self, _: u32, _: u32) -> Result<(), Fault> { Err(Fault::Unmapped) }
     fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> { self.code.fetch(pc) }
+    fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> { self.code.fetch_ahead(pc) }
     fn page_versions(&self) -> &[u32] { &self.versions }
     // The interpreter helper reports its pc; compiled code does not.
     fn note_pc(&mut self, _pc: u32) { self.interpreted += 1; }

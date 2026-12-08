@@ -141,6 +141,21 @@ impl SocBus {
         self.last_fault = Some((a, true));
         Err(Fault::Prohibited)
     }
+    /// The instruction bytes at `pc`, zero past the end of its memory; `None` where nothing is.
+    fn fetch_bytes(&mut self, pc: u32) -> Option<[u8; 4]> {
+        match self.memory(pc) {
+            Some((b, o, _)) if o < b.len() => {
+                let mut out = [0; 4];
+                for (i, v) in out.iter_mut().enumerate() {
+                    if let Some(x) = b.get(o + i) {
+                        *v = *x;
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
     #[cold]
     fn fetch_miss(&mut self, pc: u32) -> Result<[u8; 4], Fault> {
         self.last_fault = Some((pc, false));
@@ -613,18 +628,14 @@ impl Bus for SocBus {
     fn write16(&mut self, a: u32, v: u16) -> Result<(), Fault> { self.store(a, &v.to_le_bytes()) }
     fn write32(&mut self, a: u32, v: u32) -> Result<(), Fault> { self.store(a, &v.to_le_bytes()) }
     fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> {
-        match self.memory(pc) {
-            Some((b, o, _)) if o < b.len() => {
-                let mut out = [0; 4];
-                for (i, v) in out.iter_mut().enumerate() {
-                    if let Some(x) = b.get(o + i) {
-                        *v = *x;
-                    }
-                }
-                Ok(out)
-            }
-            _ => self.fetch_miss(pc),
+        match self.fetch_bytes(pc) {
+            Some(out) => Ok(out),
+            None => self.fetch_miss(pc),
         }
+    }
+    /// `fetch` without the fault record.
+    fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> {
+        self.fetch_bytes(pc)
     }
     fn page_versions(&self) -> &[u32] {
         &self.page_ver

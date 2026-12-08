@@ -91,6 +91,11 @@ mod native {
     const H_WRITE8: u32 = 24; const H_WRITE16: u32 = 32; const H_WRITE32: u32 = 40;
     const H_EXEC: u32 = 48; const H_RAISE_MEM: u32 = 56; const H_OVERFLOW: u32 = 64; const H_PIE: u32 = 72;
 
+    /// Generated code answers every failed access with LoadProhibited or StoreProhibited; a fault
+    /// that needs another response (`exec::load_fault`) is reported to the bus as unhandled.
+    fn report_unhandled<B: Bus>(bus: &mut B, fault: crate::Fault, addr: u32, pc: u32) {
+        if !matches!(fault, crate::Fault::Unmapped | crate::Fault::Prohibited | crate::Fault::Misaligned) { bus.unhandled_fault(fault, addr, pc); }
+    }
     /// Loads return the value in the low word, bit 32 = fault, bit 33 = the bus wants the block to end.
     macro_rules! read_helper {
         ($name:ident, $f:ident) => {
@@ -99,7 +104,7 @@ mod native {
                 // the helper returns before generated code resumes.
                 let bus = unsafe { &mut *bus };
                 bus.note_pc(pc);
-                match bus.$f(addr) { Ok(v) => v as u64 | (bus.block_break() as u64) << 33, Err(_) => 1 << 32 }
+                match bus.$f(addr) { Ok(v) => v as u64 | (bus.block_break() as u64) << 33, Err(fault) => { report_unhandled(bus, fault, addr, pc); 1 << 32 } }
             }
         };
     }
@@ -114,7 +119,7 @@ mod native {
                 // the helper returns before generated code resumes.
                 let bus = unsafe { &mut *bus };
                 bus.note_pc(pc);
-                match bus.$f(addr, v as $t) { Ok(()) => (bus.block_break() as u32) << 1, Err(_) => 1 }
+                match bus.$f(addr, v as $t) { Ok(()) => (bus.block_break() as u32) << 1, Err(fault) => { report_unhandled(bus, fault, addr, pc); 1 } }
             }
         };
     }

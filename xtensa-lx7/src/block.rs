@@ -321,16 +321,22 @@ pub(crate) fn must_start_block(i: &Insn) -> bool {
 /// Decode a block starting at `pc0` and register it. Only the first fetch can fault: a later
 /// unmapped instruction simply ends the block and faults when it is reached as a block start.
 fn build<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Result<(u32, u32, u16), Trap> {
-    match decode_block(cpu, bus, pc0) {
-        Some(b) => Ok(b),
-        None => Err(cpu.raise_mem(crate::state::exc::IFETCH_ERROR, pc0)),
-    }
+    let bytes = match bus.fetch(pc0) { Ok(b) => b, Err(fault) => return Err(crate::exec::fetch_fault(cpu, bus, fault, pc0)) };
+    Ok(decode_block_from(cpu, bus, pc0, bytes))
 }
 
-/// `build` without the exception: `None` when the first fetch faults, before anything changes
-/// (review T1: speculative head recovery must not enter an exception for a PC it is not at).
+/// `build` without the exception: `None` when the first instruction cannot be read ahead, before
+/// anything changes (review T1: speculative head recovery must not enter an exception for a PC it
+/// is not at, nor make an access on its behalf).
 fn decode_block<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Option<(u32, u32, u16)> {
-    let mut bytes = bus.fetch(pc0).ok()?;
+    let bytes = bus.fetch_ahead(pc0)?;
+    Some(decode_block_from(cpu, bus, pc0, bytes))
+}
+
+/// Decode and register the block at `pc0`, whose first instruction bytes are `bytes`. The rest
+/// is read ahead (`Bus::fetch_ahead`): an instruction that cannot be read ahead ends the block
+/// and is fetched for real when it is reached as a block start.
+fn decode_block_from<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32, mut bytes: [u8; 4]) -> (u32, u32, u16) {
     #[cfg(all(
         target_arch = "aarch64",
         any(target_os = "macos", target_os = "linux")
@@ -351,7 +357,7 @@ fn decode_block<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Option<(u32, u3
         n += 1; last = pc;
         pc = pc.wrapping_add(i.len as u32);
         if ends_block(&i) || n as usize == MAX_LEN { break; }
-        match bus.fetch(pc) { Ok(b) => bytes = b, Err(_) => break }
+        match bus.fetch_ahead(pc) { Some(b) => bytes = b, None => break }
     }
     cpu.blocks.extras.truncate(start as usize);
     if cpu.price_control {
@@ -382,7 +388,7 @@ fn decode_block<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Option<(u32, u3
     let bridge = if code == crate::jit::NONE { bridge_block_class(&cpu.blocks.arena[start as usize..start as usize + n as usize]) } else { 0 };
     cpu.blocks.entries[ei] = Entry { pc: pc0, start, n, chain, #[cfg(target_arch = "wasm32")] bridge, vidx: [vidx0, vidx1], ver, code };
     cpu.blocks.builds += 1;
-    Some((ei as u32, start, n))
+    (ei as u32, start, n)
 }
 
 /// Run a block (or a cut continuation) at `cpu.pc`, at most `budget` instructions.
@@ -449,7 +455,7 @@ fn refresh_priced_continuation<B: Bus>(cpu: &mut Cpu, bus: &mut B, ei: u32) {
     if !cpu.price_control || e.pc == 1 || BlockCache::valid(e, bus.page_versions()) { return; }
     let mut pc = e.pc;
     for cached in &cpu.blocks.arena[e.start as usize..(e.start + e.n as u32) as usize] {
-        let Ok(bytes) = bus.fetch(pc) else { return; };
+        let Some(bytes) = bus.fetch_ahead(pc) else { return; };
         if decode(pc, bytes) != cached.insn { return; }
         pc = pc.wrapping_add(cached.insn.len as u32);
     }
@@ -815,6 +821,7 @@ pub(crate) mod ownership_tests {
         fn write16(&mut self, a: u32, v: u16) -> Result<(), Fault> { self.0.write16(a, v) }
         fn write32(&mut self, a: u32, v: u32) -> Result<(), Fault> { self.0.write32(a, v) }
         fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> { self.0.fetch(pc) }
+        fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> { self.0.fetch_ahead(pc) }
         fn page_versions(&self) -> &[u32] { self.0.page_versions() }
         fn fast_mem(&mut self) -> Option<FastMem> {
             // Admit compiled loads but force their slow helper path.

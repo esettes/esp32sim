@@ -33,6 +33,7 @@ impl Bus for MemoryBus {
     fn write16(&mut self, a: u32, v: u16) -> Result<(), Fault> { self.helper_calls += 1; self.data.write16(a, v) }
     fn write32(&mut self, a: u32, v: u32) -> Result<(), Fault> { self.helper_calls += 1; self.data.write32(a, v) }
     fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> { self.code.fetch(pc) }
+    fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> { self.code.fetch_ahead(pc) }
     fn page_versions(&self) -> &[u32] { &self.versions }
     fn fast_mem(&mut self) -> Option<FastMem> {
         Some(FastMem { tlb: self.tlb.as_ptr(), page_ver: self.versions.as_mut_ptr() })

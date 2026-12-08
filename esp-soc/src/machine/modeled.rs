@@ -65,6 +65,10 @@ impl<B: Bus> Bus for RecordingBus<'_, B> {
         });
         result
     }
+    fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> { self.bus.fetch_ahead(pc) }
+    fn interrupt_lines(&mut self) -> Option<u32> { self.bus.interrupt_lines() }
+    fn stall_lines(&mut self) -> u32 { self.bus.stall_lines() }
+    fn unhandled_fault(&mut self, fault: Fault, addr: u32, pc: u32) { self.bus.unhandled_fault(fault, addr, pc) }
     fn page_versions(&self) -> &[u32] { self.bus.page_versions() }
     fn code_page(&mut self, pc: u32) -> u32 { self.bus.code_page(pc) }
     fn note_code_page(&mut self, vidx: u32) { self.bus.note_code_page(vidx); }
