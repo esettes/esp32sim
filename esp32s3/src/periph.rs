@@ -307,6 +307,9 @@ impl Device for FeIq {
 }
 
 // ------------------------------------------------------------------ all together
+/// RTC_CNTL_RESET_STATE in the RTC controller's register file (offset 0x38).
+const RTC_CNTL_RESET_STATE_WORD: u32 = 0x38;
+
 pub struct Peripherals {
     pub usb: UsbSerialJtag,
     pub uart: [Uart; 3],
@@ -346,6 +349,9 @@ pub struct Peripherals {
     clock: ClockTree<4>,
     pub spi_exec: bool,       // SPI1 command pending execution against the flash array
     last_status: [u32; 4],
+    /// Cores a timer-group watchdog reset alone, with the cause each reports, until the machine
+    /// takes them (`SocBus::take_core_resets`).
+    pub core_resets: [Option<u32>; 2],
     pub intmatrix_dirty: bool,
     pub ledc: Ledc,
     pub mcpwm: [Mcpwm; 2],
@@ -359,8 +365,8 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), 
     0x2e "UART2" (uart[2]) => [SRC_UART2];
     0x38 "USB_SERIAL_JTAG" (usb) => [SRC_USB_SERIAL_JTAG];
     0x23 "SYSTIMER" (systimer) => [SRC_SYSTIMER_T0, SRC_SYSTIMER_T1, SRC_SYSTIMER_T2];
-    0x1f "TIMG0" (timg[0]) => [SRC_TG0_T0, SRC_TG0_T1];
-    0x20 "TIMG1" (timg[1]) => [SRC_TG1_T0, SRC_TG1_T1];
+    0x1f "TIMG0" (timg[0]) => [SRC_TG0_T0, SRC_TG0_T1, SRC_TG0_WDT];
+    0x20 "TIMG1" (timg[1]) => [SRC_TG1_T0, SRC_TG1_T1, SRC_TG1_WDT];
     0x19 "LEDC" optional (ledc) => [SRC_LEDC];
     0x1e "MCPWM0" optional (mcpwm[0]) => [SRC_PWM0];
     0x2c "MCPWM1" optional (mcpwm[1]) => [SRC_PWM1];
@@ -420,13 +426,13 @@ impl Peripherals {
     pub fn new(mac: [u8; 6]) -> Self {
         Peripherals {
             usb: UsbSerialJtag::new(CPU_HZ), uart: [Uart::new(UartLayout::S3), Uart::new(UartLayout::S3), Uart::new(UartLayout::S3)], systimer: Systimer::new(),
-            timg: [TimerGroup::new(), TimerGroup::new()], intmatrix: IntMatrix::new(), gpio: Gpio::new(), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: RtcCntl::new(),
+            timg: [TimerGroup::with_mwdt(0), TimerGroup::with_mwdt(1)], intmatrix: IntMatrix::new(), gpio: Gpio::new(), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: RtcCntl::new(),
             efuse: Efuse::new(mac), system: SystemRegs::new(0x30), extmem: Extmem::new(), spi0: SpiMem::new(false), spi1: SpiMem::new(true),
             i2c: [crate::i2c::I2c::new(), crate::i2c::I2c::new()], lcd_cam: LcdCam::new(), spi2: GpSpi::new().diverting_dma_rx(), spi3: GpSpi::with_host(3).diverting_dma_rx(), pcnt: Pcnt::new(), wifi: WifiMac::new(CPU_HZ), fe: FeIq { word: 0 },
             aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ),
             io_mux: RegRam::new(), misc: Misc::new(), fake_reads: std::env::var("ESP_EMU_FAKE_READ").ok().map(|v| v.split(',').filter_map(|e| { let mut p = e.split(':'); let a = u32::from_str_radix(p.next()?.trim_start_matches("0x"), 16).ok()?; let o = u32::from_str_radix(p.next().unwrap_or("0").trim_start_matches("0x"), 16).ok()?; let m = u32::from_str_radix(p.next().unwrap_or("ffffffff").trim_start_matches("0x"), 16).ok()?; Some((a, (o, m))) }).collect()).unwrap_or_default(),
             clock: Self::new_clock(),
-            spi_exec: false, last_status: [0; 4], intmatrix_dirty: false,
+            spi_exec: false, last_status: [0; 4], core_resets: [None; 2], intmatrix_dirty: false,
         }
     }
 
@@ -516,6 +522,7 @@ impl Peripherals {
     /// ticks), then route GPIO input edges to the pulse counters.
     pub fn tick(&mut self, cycles: u64) -> bool {
         let mut irq_changed = Dispatch::tick(self, cycles);
+        self.apply_watchdog_outcomes();
         if !self.gpio.input_changes.is_empty() {
             let before = self.pcnt.irq();
             let gpio = &mut self.gpio;
@@ -531,6 +538,30 @@ impl Peripherals {
             irq_changed |= before != self.pcnt.irq();
         }
         irq_changed
+    }
+
+    /// A timer-group watchdog that reached RESET_SYSTEM resets the chip through the same request
+    /// the RTC controller's resets use (the cause is TG0WDT_SYS_RESET 7 or TG1WDT_SYS_RESET 8).
+    /// RESET_CPU queues a reset of the selected cores alone. A behaviour the watchdog model does
+    /// not reproduce stops a strict run; elsewhere it is printed.
+    fn apply_watchdog_outcomes(&mut self) {
+        for g in 0..2 {
+            let Some(w) = &mut self.timg[g].mwdt else { continue };
+            if let Some(cause) = w.reset_request.take() {
+                if !self.rtc.sw_reset { self.rtc.sw_reset = true; self.rtc.reset_cause = cause; }
+            }
+            let cores = std::mem::take(&mut w.cpu_reset_request);
+            for (core, pending) in self.core_resets.iter_mut().enumerate() {
+                if cores & (1 << core) != 0 && pending.is_none() { *pending = Some(w.cpu_reset_cause()); }
+            }
+            if let Some(what) = w.unverified.take() {
+                if self.misc.strict {
+                    if self.misc.strict_fault.is_none() { self.misc.strict_fault = Some(what); }
+                } else {
+                    eprintln!("[timg] PERMISSIVE: {what}; the watchdog stopped counting");
+                }
+            }
+        }
     }
 
     /// Raw per-source interrupt status (4 × 32 bits).
@@ -567,6 +598,22 @@ impl Peripherals {
             if st[src / 32] & (1 << (src % 32)) != 0 { let n = self.intmatrix.map[core][src]; if n < 32 { lines |= 1 << n; } }
         }
         lines
+    }
+    /// Take the pending single-core resets as a core mask, writing each core's cause into
+    /// RTC_CNTL_RESET_STATE (PROCPU [5:0], APPCPU [11:6]; the other bits are kept). A pending chip
+    /// reset resets every core anyway, so it discards them and the mask is 0.
+    pub fn take_core_resets(&mut self) -> u32 {
+        let resets = std::mem::take(&mut self.core_resets);
+        if self.rtc.sw_reset { return 0; }
+        let mut cores = 0;
+        for (core, cause) in resets.iter().enumerate() {
+            let Some(cause) = *cause else { continue };
+            let shift = 6 * core as u32;
+            let state = self.rtc.ram.read(RTC_CNTL_RESET_STATE_WORD);
+            self.rtc.ram.write(RTC_CNTL_RESET_STATE_WORD, (state & !(0x3f << shift)) | (cause & 0x3f) << shift);
+            cores |= 1 << core;
+        }
+        cores
     }
     /// SYSTEM_CORE_1_CONTROL_0: (clkgate_en, reseting, runstall)
     pub fn core1_control(&self) -> (bool, bool, bool) { let v = self.system.ram.read(0); (v & 2 != 0, v & 4 != 0, v & 1 != 0) }
