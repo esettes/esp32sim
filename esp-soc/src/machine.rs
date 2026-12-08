@@ -513,7 +513,42 @@ impl<S: Soc> Machine<S> {
     /// uses complete quanta (`QUANTUM` by default), so a busy round can exceed the budget by up to
     /// `quantum - 1` steps, but the cycle ceiling cuts the final round short.
     /// The modeled path schedules one priced event at a time.
+    /// Run until a stop. A reset of single cores (`SocBus::take_core_resets`) is applied here and
+    /// the run goes on with what is left of `max_insns`; a chip reset returns `Stop::SwReset`.
     pub fn run(&mut self, max_insns: u64) -> Stop {
+        let start = self.run_steps;
+        loop {
+            let stop = self.run_segment(max_insns.saturating_sub(self.run_steps - start));
+            if !matches!(stop, Stop::SwReset) { return stop; }
+            match self.reset_cores_alone() {
+                Ok(true) => continue,
+                Ok(false) => return stop,
+                Err(refused) => return refused,
+            }
+        }
+    }
+
+    /// Reset the cores a watchdog selected, leaving peripherals, memories and the other cores as
+    /// they are. `Ok(false)` when none was pending (the stop is a chip reset).
+    fn reset_cores_alone(&mut self) -> Result<bool, Stop> {
+        let cores = self.bus.take_core_resets();
+        if cores == 0 { return Ok(false); }
+        for i in (0..S::CORES).filter(|&i| cores & (1 << i) != 0) {
+            S::reset_core_with_bus(&mut self.cores[i], &mut self.bus, i);
+            self.model_ready_at[i] = self.bus.cycles();
+            let facts = LifecycleFacts { kind: LifecycleKind::CoreReset(i), chip: S::NAME, cores: S::CORES, cpu_hz: S::CPU_HZ };
+            if let Some(model) = &mut self.cost {
+                if let Err(reason) = model.lifecycle(&facts) {
+                    let stop = Stop::CostModelLifecycle { kind: facts.kind, reason };
+                    self.model_stop = Some(stop.clone());
+                    return Err(stop);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn run_segment(&mut self, max_insns: u64) -> Stop {
         self.web_poll_input();
         self.refresh_irq();
         if self.bus.board_ref().uses_gpio_waveform() {
@@ -937,6 +972,18 @@ impl<S: Soc> Machine<S> {
     /// Nothing else about a run changes: stubs, probes, observers, scripts and the console work
     /// as in `run`; `max_cycles` is not consulted.
     pub fn run_until_cycle(&mut self, target: u64) -> RunUntil {
+        loop {
+            let result = self.run_until_cycle_segment(target);
+            if !matches!(result, RunUntil::Stop(Stop::SwReset)) { return result; }
+            match self.reset_cores_alone() {
+                Ok(true) => continue,
+                Ok(false) => return result,
+                Err(refused) => return RunUntil::Stop(refused),
+            }
+        }
+    }
+
+    fn run_until_cycle_segment(&mut self, target: u64) -> RunUntil {
         let quantum = if self.bus.board_ref().uses_gpio_waveform() {
             if self.has_timing_model() { return RunUntil::Stop(Stop::CostModelLifecycle { kind: LifecycleKind::Attach, reason: GPIO_WAVEFORM_TIMING_ERROR.into() }); }
             1

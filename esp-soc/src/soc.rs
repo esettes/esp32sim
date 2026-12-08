@@ -192,6 +192,11 @@ pub trait SocBus: Bus {
     /// Chip reset: re-create the digital peripherals, keep what survives on silicon. Returns the cause.
     fn reboot(&mut self, mac: [u8; 6]) -> u32;
     fn sw_reset(&self) -> bool;
+    /// Cores a watchdog reset alone (bit n = core n), taken once; `sw_reset` is true while any is
+    /// pending, so every scheduling loop stops for it, and `Machine::run` resets those cores and
+    /// goes on without touching the rest of the chip. The bus has already recorded each core's
+    /// reset cause. A chip reset pending at the same time wins: the bus then returns 0.
+    fn take_core_resets(&mut self) -> u32 { 0 }
     /// The board's reset button: the chip resets with this cause at the next scheduling round,
     /// through the same path as a reset the firmware asked for.
     fn request_reset(&mut self, cause: u32);
