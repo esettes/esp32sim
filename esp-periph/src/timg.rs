@@ -1,5 +1,6 @@
 //! Timer group: two 54-bit timers on APB with prescaler and alarm, plus the RTC calibration register.
 use crate::device::{Device, WriteEffect};
+use crate::mwdt::Mwdt;
 use crate::regram::RegRam;
 use crate::{RTC_SLOW_HZ, XTAL_HZ};
 use emu_core::ClockDomain;
@@ -9,6 +10,9 @@ pub struct TimerGroup {
     ram: RegRam,
     pub t: [Timer; 2],
     pub int_raw: u32, pub int_ena: u32,
+    /// The main watchdog, on chips whose model has one (`with_mwdt`); without it WDTCONFIG0..
+    /// WDTWPROTECT stay in the register RAM, as before.
+    pub mwdt: Option<Mwdt>,
 }
 #[derive(Default, Clone, Copy)]
 pub struct Timer { pub config: u32, pub count: u64, pub latch: u64, pub alarm: u64, pub load: u64, pub prescale_acc: u64 }
@@ -102,11 +106,19 @@ impl TimerGroup {
     /// than 1.6 ms round to zero ticks and never fire.
     pub fn new() -> Self {
         let t = Timer { config: 0x6000_2000, ..Timer::default() };
-        TimerGroup { ram: RegRam::new(), t: [t; 2], int_raw: 0, int_ena: 0 }
+        TimerGroup { ram: RegRam::new(), t: [t; 2], int_raw: 0, int_ena: 0, mwdt: None }
+    }
+    /// A timer group with the ESP32-S3 main watchdog (`crate::mwdt`); `group` picks its reset cause.
+    pub fn with_mwdt(group: usize) -> Self {
+        TimerGroup { mwdt: Some(Mwdt::new(group)), ..Self::new() }
     }
     pub fn tick(&mut self, apb_ticks: u64) {
         for i in 0..2 {
             self.t[i].step(apb_ticks, (1 << 54) - 1, || self.int_raw |= 1 << i);
+        }
+        if let Some(w) = &mut self.mwdt {
+            w.tick(apb_ticks);
+            if std::mem::take(&mut w.int_pending) { self.int_raw |= 1 << 2; }   // INT_RAW.WDT
         }
     }
     pub fn read(&mut self, off: u32) -> u32 {
@@ -114,6 +126,7 @@ impl TimerGroup {
         if i < 2 {
             return self.t[i].read(o);
         }
+        if let Some(w) = &self.mwdt { if Mwdt::owns(off) { return w.read(off); } }
         match off {
             0x68 => (self.ram.read(off) & !(1 << 15)) | (1 << 15),                       // RTCCALICFG: always RDY
             0x6c => { let n = (self.ram.read(0x68) >> 16) & 0x7fff; ((n as u64 * XTAL_HZ / RTC_SLOW_HZ) as u32) << 7 }   // RTCCALICFG1 value
@@ -128,6 +141,7 @@ impl TimerGroup {
             self.t[i].write(o, v, (1 << 54) - 1);
             return;
         }
+        if let Some(w) = &mut self.mwdt { if Mwdt::owns(off) { w.write(off, v); return; } }
         match off {
             0x70 => self.int_ena = v, 0x7c => self.int_raw &= !v,
             _ => self.ram.write(off, v),
@@ -139,7 +153,11 @@ impl Default for TimerGroup { fn default() -> Self { Self::new() } }
 impl Device for TimerGroup {
     fn read(&mut self, off: u32) -> u32 { TimerGroup::read(self, off) }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { TimerGroup::write(self, off, v); WriteEffect::NONE }
-    fn irq_sources(&self) -> u64 { (self.int_raw & self.int_ena & 3) as u64 }
+    /// T0, T1 and, with a modelled watchdog, WDT (INT bit 2).
+    fn irq_sources(&self) -> u64 {
+        let mask = if self.mwdt.is_some() { 7 } else { 3 };
+        (self.int_raw & self.int_ena & mask) as u64
+    }
     fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::Apb) }
     fn tick(&mut self, apb_ticks: u64) { TimerGroup::tick(self, apb_ticks) }
     /// APB ticks until the earliest armed alarm.
@@ -149,6 +167,9 @@ impl Device for TimerGroup {
         for t in &self.t {
             let Some((steps, div)) = t.alarm_gap() else { continue };
             let apb = (steps * div).saturating_sub(t.prescale_acc);
+            best = Some(best.map_or(apb, |b| b.min(apb)));
+        }
+        if let Some(apb) = self.mwdt.as_ref().and_then(Mwdt::next_deadline) {
             best = Some(best.map_or(apb, |b| b.min(apb)));
         }
         best
