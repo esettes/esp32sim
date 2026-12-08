@@ -395,7 +395,7 @@ fn reboot_keeps_what_silicon_keeps() {
     let p = &m.bus.periph;
     assert_eq!(p.efuse.ram.read(0x44), 0xdead_beef); assert_eq!(p.gpio.strap, 0x7);
     assert_eq!(p.rtc.ram.read(0x120), 0x1234); assert_eq!(p.rtc.slow_ticks, 999);
-    assert_eq!(p.rtc.ram.read(0x38), cause | (cause << 6));
+    assert_eq!(p.rtc.ram.read(0x38), 0xf000 | cause | (cause << 6), "both causes, and bits 15:12 as the watch reads them after every reset");
     assert_eq!(p.rtc.reset_cause, cause, "reset_cause() reports the cause, not POWERON");
     assert!(!p.usb.connected, "an unplugged USB cable stays unplugged");
     assert_eq!(p.i2s0.pcm, vec![1, 2, 3]);

@@ -47,7 +47,7 @@ impl Cpu {
     pub fn check_interrupts_pending(&self) -> u32 {
         // NMI ignores both INTENABLE and PS.INTLEVEL (Xtensa ISA, section 4.4.6).
         let pending = self.interrupt & (self.intenable | INTTYPE_NMI);
-        if pending == 0 { return 0; }
+        if pending == 0 || self.clock_gated { return 0; }
         let mask_level = if self.excm() { self.intlevel().max(EXCM_LEVEL) } else { self.intlevel() };
         pending & (INT_ABOVE[mask_level as usize] | INTTYPE_NMI)
     }
@@ -236,7 +236,7 @@ fn step_outcome_inner<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
         return StepOutcome { pc, next_pc: cpu.pc, bytes: None, length: 0, kind: StepKind::TrapBefore(t), control: None };
     }
     if cpu.waiting {
-        cpu.advance_ccount(cpu.approximate_cpi);
+        if !cpu.clock_gated { cpu.advance_ccount(cpu.approximate_cpi); }
         return StepOutcome { pc, next_pc: pc, bytes: None, length: 0, kind: StepKind::Idle, control: None };
     }
 

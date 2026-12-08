@@ -311,6 +311,8 @@ impl Device for FeIq {
 const RTC_CNTL_RESET_STATE_WORD: u32 = 0x38;
 
 pub struct Peripherals {
+    /// Pins the board wires to device outputs it does not model (`Board::unmodelled_wake_pins`).
+    pub unmodelled_wake_pins: Vec<(u8, &'static str)>,
     pub usb: UsbSerialJtag,
     pub uart: [Uart; 3],
     pub systimer: Systimer,
@@ -420,18 +422,29 @@ impl DeviceSet for Peripherals {
     }
 }
 
+/// eFuse RD_REPEAT_DATA1 (WDT_DELAY_SEL in bits 17:16).
+const EFUSE_RD_REPEAT_DATA1: u32 = 0x34;
+
 impl Peripherals {
     /// CPU cycles since this peripheral set was built.
     pub(crate) fn clock_cycles(&self) -> u64 { self.clock.cycles() }
+    /// Advance the clock tree alone, handing each domain's ticks to `deliver`.
+    pub(crate) fn clock_advance(&mut self, cycles: u64, deliver: impl FnMut(ClockDomain, u64)) { self.clock.advance(&Self::CLOCKS, cycles, deliver); }
+    /// The RTC controller with the S3 sleep model and WAKEUP_STATE at its reset value.
+    fn new_rtc() -> RtcCntl {
+        let mut rtc = RtcCntl::new().with_sleep(&crate::sleep::S3_SLEEP);
+        rtc.ram.write(0x3c, crate::sleep::WAKEUP_STATE_RESET);
+        rtc
+    }
     pub fn new(mac: [u8; 6]) -> Self {
         Peripherals {
             usb: UsbSerialJtag::new(CPU_HZ), uart: [Uart::new(UartLayout::S3), Uart::new(UartLayout::S3), Uart::new(UartLayout::S3)], systimer: Systimer::new(),
-            timg: [TimerGroup::with_mwdt(0), TimerGroup::with_mwdt(1)], intmatrix: IntMatrix::new(), gpio: Gpio::new(), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: RtcCntl::new(),
+            timg: [TimerGroup::with_mwdt(0), TimerGroup::with_mwdt(1)], intmatrix: IntMatrix::new(), gpio: Gpio::new(), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: Self::new_rtc(),
             efuse: Efuse::new(mac), system: SystemRegs::new(0x30), extmem: Extmem::new(), spi0: SpiMem::new(false), spi1: SpiMem::new(true),
             i2c: [crate::i2c::I2c::new(), crate::i2c::I2c::new()], lcd_cam: LcdCam::new(), spi2: GpSpi::new().diverting_dma_rx(), spi3: GpSpi::with_host(3).diverting_dma_rx(), pcnt: Pcnt::new(), wifi: WifiMac::new(CPU_HZ), fe: FeIq { word: 0 },
             aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ),
             io_mux: RegRam::new(), misc: Misc::new(), fake_reads: std::env::var("ESP_EMU_FAKE_READ").ok().map(|v| v.split(',').filter_map(|e| { let mut p = e.split(':'); let a = u32::from_str_radix(p.next()?.trim_start_matches("0x"), 16).ok()?; let o = u32::from_str_radix(p.next().unwrap_or("0").trim_start_matches("0x"), 16).ok()?; let m = u32::from_str_radix(p.next().unwrap_or("ffffffff").trim_start_matches("0x"), 16).ok()?; Some((a, (o, m))) }).collect()).unwrap_or_default(),
-            clock: Self::new_clock(),
+            clock: Self::new_clock(), unmodelled_wake_pins: Vec::new(),
             spi_exec: false, last_status: [0; 4], core_resets: [None; 2], intmatrix_dirty: false,
         }
     }
@@ -487,6 +500,7 @@ impl Peripherals {
             for (group, bit) in [17, 20].iter().enumerate() { if v & (1 << bit) != 0 { self.mcpwm[group] = Mcpwm::new(160 + group as u32 * 6, 9); } }
         }
         let fx = mmio::write32(self, addr, v);
+        if addr & !0xfff == PERIPH_BASE + 0x8000 { self.after_rtc_write(); }
         if fx.contains(WriteEffect::SPI_EXEC) { self.spi_exec = true; }
         if fx.contains(WriteEffect::INTMAP) { self.intmatrix_dirty = true; }
         // ESP-IDF v5.5.4 soc/system_reg.h: PERIP_CLK_EN1/RST_EN1 LCD_CAM bit 8.
@@ -521,6 +535,8 @@ impl Peripherals {
     /// Advance device time by `cycles` CPU cycles (every clocked device gets its own clock's
     /// ticks), then route GPIO input edges to the pulse counters.
     pub fn tick(&mut self, cycles: u64) -> bool {
+        self.sync_rwdt_stage0_shift();
+        if self.rtc.asleep().is_some() { return self.tick_asleep(cycles); }
         let mut irq_changed = Dispatch::tick(self, cycles);
         self.apply_watchdog_outcomes();
         if !self.gpio.input_changes.is_empty() {
@@ -540,6 +556,15 @@ impl Peripherals {
         irq_changed
     }
 
+    /// The RTC watchdog's stage-0 timeout is the WDTCONFIG1 value times 2^(1 + eFuse
+    /// WDT_DELAY_SEL): ESP-IDF's S3 HAL (`rwdt_ll_config_stage`, v5.5.4) writes `ticks >> 1` and
+    /// documents the implicit multiplier; the watch survives the 1 s stage ESP-IDF arms around a
+    /// 491.6 ms light sleep, which a timeout of half that would not allow.
+    fn sync_rwdt_stage0_shift(&mut self) {
+        let wdt_delay_sel = (self.efuse.ram.read(EFUSE_RD_REPEAT_DATA1) >> 16) & 3;
+        self.rtc.rwdt_stage0_shift = 1 + wdt_delay_sel;
+    }
+
     /// A timer-group watchdog that reached RESET_SYSTEM resets the chip through the same request
     /// the RTC controller's resets use (the cause is TG0WDT_SYS_RESET 7 or TG1WDT_SYS_RESET 8).
     /// RESET_CPU queues a reset of the selected cores alone. A behaviour the watchdog model does
@@ -554,13 +579,7 @@ impl Peripherals {
             for (core, pending) in self.core_resets.iter_mut().enumerate() {
                 if cores & (1 << core) != 0 && pending.is_none() { *pending = Some(w.cpu_reset_cause()); }
             }
-            if let Some(what) = w.unverified.take() {
-                if self.misc.strict {
-                    if self.misc.strict_fault.is_none() { self.misc.strict_fault = Some(what); }
-                } else {
-                    eprintln!("[timg] PERMISSIVE: {what}; the watchdog stopped counting");
-                }
-            }
+            if let Some(what) = w.unverified.take() { self.misc.unmodelled("timg", what, "the watchdog stopped counting"); }
         }
     }
 
@@ -572,7 +591,10 @@ impl Peripherals {
 
     /// Cycles until the next systimer or timer-group alarm can fire — the only device events
     /// firmware times precisely. Slightly conservative (one device tick early), never late.
-    pub fn cycles_until_timer(&self) -> u32 { Dispatch::cycles_until_deadline(self) }
+    pub fn cycles_until_timer(&self) -> u32 {
+        if self.rtc.asleep().is_some() { return self.cycles_until_wake(); }
+        Dispatch::cycles_until_deadline(self)
+    }
     pub fn lines_dirty(&mut self) -> bool { let st = self.source_status(); if st != self.last_status { self.last_status = st; true } else { false } }
     /// Interrupt lines for both cores in one pass over the sources that are active.
     pub fn cpu_lines_both(&self) -> (u32, u32) {

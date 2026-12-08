@@ -24,7 +24,8 @@ impl emu_core::Core for Cpu {
     }
     fn irq_pending(&self) -> bool { self.check_interrupts_pending() != 0 }
     fn irq_bits(irq: &u32) -> u32 { *irq }
-    fn advance_cycles(&mut self, cycles: u32) { self.advance_ccount(cycles) }
+    /// A core whose clock the SoC stopped does not count CCOUNT.
+    fn advance_cycles(&mut self, cycles: u32) { if !self.clock_gated { self.advance_ccount(cycles) } }
     fn set_approximate_cpi(&mut self, cycles: u32) { self.approximate_cpi = cycles.max(1); }
     fn step_charges_cpi(&self) -> bool { true }
     fn take_timing_extra(&mut self) -> u32 { std::mem::take(&mut self.timing_extra) }
@@ -34,7 +35,7 @@ impl emu_core::Core for Cpu {
     #[inline]
     fn cycles_until_wake(&self) -> Option<u64> {
         let armed = self.intenable & !self.interrupt & TIMER_LINES;
-        if !self.waiting || armed == 0 { return None; }
+        if !self.waiting || armed == 0 || self.clock_gated { return None; }
         self.timer_wake(armed)
     }
     fn step<B: Bus>(&mut self, bus: &mut B) -> StepOutcome { crate::exec::step_outcome(self, bus) }
@@ -159,6 +160,30 @@ mod tests {
         cpu.set_irq(0);
         cpu.set_irq(INTTYPE_EDGE);
         assert_eq!(cpu.interrupt, INTTYPE_EDGE);
+    }
+
+    #[test]
+    fn a_clock_gated_core_neither_runs_counts_nor_takes_interrupts_and_resumes_as_it_was() {
+        use crate::state::{INTTYPE_NMI, TIMER_INTERRUPT};
+        let mut cpu = crate::Cpu::new(0);
+        let mut ram = FlatRam::new(0x4000_0000, 0x1000);
+        cpu.pc = 0x4000_0100;
+        cpu.ps = 0;
+        cpu.intenable = 1 << TIMER_INTERRUPT[0];
+        cpu.ccompare[0] = 10;
+        let (pc, ccount) = (cpu.pc, cpu.ccount);
+        cpu.set_clock_gated(true);
+        assert!(cpu.waiting() && cpu.clock_gated);
+        cpu.set_irq(INTTYPE_NMI);
+        assert!(!cpu.irq_pending(), "no interrupt while the clock is stopped, not even the NMI");
+        assert_eq!(cpu.cycles_until_wake(), None);
+        assert!(matches!(cpu.step(&mut ram).kind, StepKind::Idle));
+        cpu.idle_advance(1000);
+        cpu.advance_cycles(5);
+        assert_eq!((cpu.pc, cpu.ccount), (pc, ccount), "neither executes nor counts CCOUNT");
+        cpu.set_clock_gated(false);
+        assert!(!cpu.waiting(), "a running core resumes running");
+        assert!(cpu.irq_pending(), "the latched NMI is taken once the clock runs");
     }
 
     #[test]

@@ -48,6 +48,12 @@ impl Soc for S3 {
         c.set_ar(0, 0);
     }
     fn irqs(bus: &SocBus, out: &mut [u32]) { let (l0, l1) = bus.periph.cpu_lines_both(); out[0] = l0; out[1] = l1; }
+    /// A sleeping chip's cores have their clocks stopped: they resume where they were on a light
+    /// sleep's wake; a deep sleep's wake resets them.
+    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+        let gated = bus.periph.rtc.asleep().is_some();
+        for core in cores { core.set_clock_gated(gated); }
+    }
     /// Core 0 is always running. SYSTEM_CORE_1_CONTROL_0 controls core 1's clock gate, reset,
     /// and run-stall state.
     fn core_state(bus: &SocBus, core: usize) -> CoreState {
@@ -56,6 +62,9 @@ impl Soc for S3 {
         if reset { CoreState::Reset } else if clk && !stall { CoreState::Running } else { CoreState::Held }
     }
 }
+
+/// RESET_STATE bits 31:16 (reset masks, OCD and JTAG flags): RTC-domain state a chip reset keeps.
+fn old_state_upper(rtc: &esp_periph::RegRam) -> u32 { rtc.read(0x38) & 0xffff_0000 }
 
 impl esp_soc::SocBus for SocBus {
     fn enable_ble(&mut self, elf: &esp_soc::elf::Elf) -> Result<(), String> { self.ble.enable(&elf.by_name, elf.symbol_sizes.get("esp_bt_controller_init").copied().unwrap_or(0), &<Self as esp_soc::ble::vhci::VhciBus>::abi()) }
@@ -156,13 +165,16 @@ impl esp_soc::SocBus for SocBus {
         Ok(img.entry)
     }
     /// Digital peripherals re-initialised, cache MMU invalid; SRAM, RTC memories, efuses and the
-    /// RTC-domain registers survive, as on silicon. Returns the cause the ROM will report.
+    /// RTC-domain registers survive, as on silicon, except that a deep sleep's wake finds the
+    /// powered-down RAM's contents lost. Returns the cause the ROM will report.
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
         self.ble.restore_flash(&mut self.flash);
         self.ble.reset();
         self.flush_ticks();
         self.cancel_spi2_timing();
         let cause = self.periph.rtc.reset_cause;
+        let deep_sleep_wake = cause == esp_periph::RST_DEEPSLEEP;
+        let psram_lost = deep_sleep_wake && !self.periph.vdd_spi_kept_in_deep_sleep();
         let mut old = std::mem::replace(&mut self.periph, periph::Peripherals::new(mac));
         let p = &mut self.periph;
         // The host AP and network survive a guest reboot; only the MAC and relay queues reset.
@@ -182,10 +194,18 @@ impl esp_soc::SocBus for SocBus {
         p.spi0.octal_flash = old.spi0.octal_flash; p.spi1.octal_flash = old.spi1.octal_flash; p.spi1.flash_cr2 = old.spi1.flash_cr2;
         p.spi0.psram_mr[2] = old.spi0.psram_mr[2]; p.spi1.psram_mr[2] = old.spi1.psram_mr[2];
         p.rtc.ram = old.rtc.ram; p.rtc.slow_ticks = old.rtc.slow_ticks; p.rtc.reset_cause = cause;
-        p.usb.connected = old.usb.connected;            // the host side of the USB cable is not reset
-        p.rtc.ram.write(0x38, cause | (cause << 6));
+        // The host side of the USB cable is not reset. A link the guest dropped (USB pad disabled,
+        // as ESP-IDF does around a light sleep) comes back only through a deep sleep (measured).
+        p.usb.connected = old.usb.connected;
+        p.usb.link_lost = old.usb.link_lost;
+        if deep_sleep_wake { p.usb.restore_lost_link(); }
+        // RESET_STATE: both causes, the flags measured after every reset (bits 15:12), the JTAG
+        // flag measured after a deep-sleep wake; the other upper bits are RTC-domain state.
+        let upper = old_state_upper(&p.rtc.ram) | if deep_sleep_wake { crate::sleep::RESET_STATE_DEEP_SLEEP_JTAG_FLAG } else { 0 };
+        p.rtc.ram.write(0x38, upper | crate::sleep::RESET_STATE_FLAGS | cause | (cause << 6));
         p.rtc.ram.write(0x98, 0);                       // watchdog disarmed by the reset; the ROM re-arms it
         p.i2s0.pcm = old.i2s0.pcm; p.i2s0.frames_out = old.i2s0.frames_out; p.i2s1.pcm = old.i2s1.pcm; p.i2s1.frames_out = old.i2s1.frames_out;   // keep the captured audio continuous
+        if deep_sleep_wake { self.lose_powered_down_memory(psram_lost); }
         self.mmu = [MMU_INVALID; MMU_ENTRIES];
         self.invalidate_tlb();
         self.reset_approximate_cache();
@@ -227,10 +247,12 @@ impl esp_soc::SocBus for SocBus {
     }
     fn gpio_release_input(&mut self, pin: u8) {
         self.irq_dirty |= esp_soc::gpio::release_and_report(&mut self.periph.gpio, &mut self.gpio_events, self.cycles, pin);
+        self.poll_sleep_wake();
         self.refresh_tick_budget();
     }
     fn gpio_set_input(&mut self, pin: u8, level: bool) {
         self.irq_dirty |= self.periph.gpio.set_input(pin, level);
+        self.poll_sleep_wake();
         // Host edges queue PCNT work without going through the MMIO refresh hook.
         // Recompute the threshold without dropping cycles already pending.
         self.refresh_tick_budget();

@@ -67,6 +67,16 @@ pub struct Misc {
     pub strict_fault: Option<String>,
 }
 impl Misc {
+    /// A behaviour a device model does not reproduce. Strict mode records `what` and the machine
+    /// stops at the next step boundary; permissive mode prints it under `area` with what the model
+    /// does instead (`instead`), and goes on.
+    pub fn unmodelled(&mut self, area: &str, what: String, instead: &str) {
+        if self.strict {
+            if self.strict_fault.is_none() { self.strict_fault = Some(what); }
+        } else {
+            eprintln!("[{area}] PERMISSIVE: {what}; {instead}");
+        }
+    }
     pub fn new() -> Misc { Misc { generic: HashMap::new(), active_optional: Vec::new(), optional_sources: [0; 4], seen: HashSet::new(), log_unknown: false, log_all: false, cur_pc: 0, mmio_log: None, strict: false, strict_tolerated: Vec::new(), tolerated_counts: HashMap::new(), strict_fault: None } }
 }
 impl Default for Misc { fn default() -> Self { Self::new() } }
