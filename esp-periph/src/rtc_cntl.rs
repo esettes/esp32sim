@@ -1,5 +1,6 @@
 use crate::device::{Device, WriteEffect};
 use crate::regram::RegRam;
+use crate::wdt_stages::{AfterLastStage, OffStage, StagePolicy, WatchdogStages, WDT_KEY};
 use emu_core::ClockDomain;
 
 // ------------------------------------------------------------------ RTC controller
@@ -11,11 +12,15 @@ pub fn reset_cause_name(c: u32) -> &'static str {
             12 => "RTC_SW_CPU_RESET", 13 => "RTCWDT_CPU_RESET", 15 => "RTCWDT_BROWN_OUT_RESET", 16 => "RTCWDT_RTC_RESET", 17 => "TG1WDT_CPU_RESET", 18 => "SUPER_WDT_RESET", _ => "?" }
 }
 
+/// How this model has always run the RTC watchdog's stages: an OFF stage is skipped, stage 3 is
+/// followed by stage 0, a zero timeout expires at once. Not verified on silicon.
+const RWDT_POLICY: StagePolicy = StagePolicy { after_last: AfterLastStage::WrapToFirst, off_stage: OffStage::SkipWithoutCounting, zero_timeout_fires: true, settle_after_action: None };
+
 /// RTC_CNTL: reset control, slow-clock time and the RTC watchdog.
 /// WDTCONFIG0..WDTWPROTECT live at 0x98..0xb0 on S3 and 0x90..0xa8 on C3.
 /// `esp_restart()` on ESP-IDF 5.x arms this watchdog and spins until it resets the chip.
 pub struct RtcCntl { pub ram: RegRam, pub slow_ticks: u64, pub time_latch: u64, pub sw_reset: bool, pub reset_cause: u32,
-                     wdt_base: u32, wdt_count: u64, wdt_stage: usize, wdt_unlocked: bool,
+                     wdt_base: u32, wdt: WatchdogStages, wdt_unlocked: bool,
                      /// S3 only: the SENS block at +0x800 converts on SAR_MEAS1_START (see `sens_meas`); the chip refreshes
                      /// `now_cycles` before each access so a waveform source is sampled at the right emulated time.
                      pub sens_adc: bool, pub analog: crate::analog::AnalogInputs, pub now_cycles: u64 }
@@ -26,28 +31,23 @@ impl RtcCntl {
     pub fn wdt_tick(&mut self, ticks: u64) {
         let conf0 = self.ram.read(self.wdt_base);
         if conf0 & (1 << 31) == 0 { return; }
-        self.wdt_count += ticks;
-        while self.wdt_stage < 4 {
-            let timeout = self.ram.read(self.wdt_base + 4 + 4 * self.wdt_stage as u32) as u64;
-            let action = (conf0 >> (28 - 3 * self.wdt_stage as u32)) & 7;
-            if action == 0 { self.wdt_stage += 1; continue; }              // stage disabled: skip
-            if self.wdt_count < timeout { break; }
-            self.wdt_count = 0; self.wdt_stage += 1;
-            match action {
-                1 => { self.ram.write(0x44, self.ram.read(0x44) | (1 << 3)); }   // INT_RAW.WDT
-                2 => self.request_reset(RST_RTCWDT_CPU),
-                3 => self.request_reset(RST_RTCWDT_SYS),
-                4 => self.request_reset(RST_RTCWDT_RTC),
-                _ => {}
-            }
-            if self.sw_reset { break; }
-        }
-        if self.wdt_stage >= 4 { self.wdt_stage = 0; }
+        let timeouts: [u64; 4] = std::array::from_fn(|stage| self.ram.read(self.wdt_base + 4 + 4 * stage as u32) as u64);
+        let actions: [u32; 4] = std::array::from_fn(|stage| (conf0 >> (28 - 3 * stage as u32)) & 7);
+        let (mut int, mut cause) = (false, None);
+        self.wdt.advance(ticks, 1, timeouts, actions, RWDT_POLICY, |_, action| match action {
+            1 => { int = true; false }
+            2 => { cause = Some(RST_RTCWDT_CPU); true }
+            3 => { cause = Some(RST_RTCWDT_SYS); true }
+            4 => { cause = Some(RST_RTCWDT_RTC); true }
+            _ => false,
+        });
+        if int { self.ram.write(0x44, self.ram.read(0x44) | (1 << 3)); }   // INT_RAW.WDT
+        if let Some(cause) = cause { self.request_reset(cause); }
     }
     pub fn new() -> Self { let mut r = Self::with_wdt_base(0x98); r.sens_adc = true; r }
     pub fn new_c3() -> Self { Self::with_wdt_base(0x90) }
     pub fn with_wdt_base(wdt_base: u32) -> Self {
-        let mut r = RtcCntl { ram: RegRam::new(), slow_ticks: 0, time_latch: 0, sw_reset: false, reset_cause: RST_POWERON, wdt_base, wdt_count: 0, wdt_stage: 0, wdt_unlocked: false,
+        let mut r = RtcCntl { ram: RegRam::new(), slow_ticks: 0, time_latch: 0, sw_reset: false, reset_cause: RST_POWERON, wdt_base, wdt: WatchdogStages::default(), wdt_unlocked: false,
                               sens_adc: false, analog: crate::analog::AnalogInputs::new(240_000_000), now_cycles: 0 };
         r.ram.write(0x38, 1 | (1 << 6));           // RESET_STATE: reset cause POWERON for both CPUs
         r.ram.write(0x74, 0);                        // CLK_CONF
@@ -68,9 +68,9 @@ impl RtcCntl {
             0x0 => { if v & (1 << 31) != 0 { self.request_reset(RST_SW_SYS); } else if v & (1 << 5) != 0 { self.request_reset(RST_SW_CPU); } self.ram.write(off, v & !((1 << 31) | (1 << 5))); }   // OPTIONS0.SW_SYS_RST / SW_PROCPU_RST
             0xc => { if v & (1 << 31) != 0 { self.time_latch = self.slow_ticks; } self.ram.write(off, v); }
             0x80c | 0x830 if self.sens_adc => self.sens_meas(off, v),
-            _ if off == wdt + 0x18 => { self.wdt_unlocked = v == 0x50D8_3AA1; self.ram.write(off, v); }
-            _ if (wdt..=wdt + 0x10).contains(&off) => { if self.wdt_unlocked { if off == wdt && (v ^ self.ram.read(wdt)) & (1 << 31) != 0 { self.wdt_count = 0; self.wdt_stage = 0; } self.ram.write(off, v); } }
-            _ if off == wdt + 0x14 => { if self.wdt_unlocked && v & (1 << 31) != 0 { self.wdt_count = 0; self.wdt_stage = 0; } }   // WDTFEED
+            _ if off == wdt + 0x18 => { self.wdt_unlocked = v == WDT_KEY; self.ram.write(off, v); }
+            _ if (wdt..=wdt + 0x10).contains(&off) => { if self.wdt_unlocked { if off == wdt && (v ^ self.ram.read(wdt)) & (1 << 31) != 0 { self.wdt.feed(); } self.ram.write(off, v); } }
+            _ if off == wdt + 0x14 => { if self.wdt_unlocked && v & (1 << 31) != 0 { self.wdt.feed(); } }   // WDTFEED
             _ => self.ram.write(off, v),
         }
     }
