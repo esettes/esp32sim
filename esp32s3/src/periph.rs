@@ -420,6 +420,9 @@ impl DeviceSet for Peripherals {
     }
 }
 
+/// eFuse RD_REPEAT_DATA1 (WDT_DELAY_SEL in bits 17:16).
+const EFUSE_RD_REPEAT_DATA1: u32 = 0x34;
+
 impl Peripherals {
     /// CPU cycles since this peripheral set was built.
     pub(crate) fn clock_cycles(&self) -> u64 { self.clock.cycles() }
@@ -521,6 +524,7 @@ impl Peripherals {
     /// Advance device time by `cycles` CPU cycles (every clocked device gets its own clock's
     /// ticks), then route GPIO input edges to the pulse counters.
     pub fn tick(&mut self, cycles: u64) -> bool {
+        self.sync_rwdt_stage0_shift();
         let mut irq_changed = Dispatch::tick(self, cycles);
         self.apply_watchdog_outcomes();
         if !self.gpio.input_changes.is_empty() {
@@ -538,6 +542,15 @@ impl Peripherals {
             irq_changed |= before != self.pcnt.irq();
         }
         irq_changed
+    }
+
+    /// The RTC watchdog's stage-0 timeout is the WDTCONFIG1 value times 2^(1 + eFuse
+    /// WDT_DELAY_SEL): ESP-IDF's S3 HAL (`rwdt_ll_config_stage`, v5.5.4) writes `ticks >> 1` and
+    /// documents the implicit multiplier; the watch survives the 1 s stage ESP-IDF arms around a
+    /// 491.6 ms light sleep, which a timeout of half that would not allow.
+    fn sync_rwdt_stage0_shift(&mut self) {
+        let wdt_delay_sel = (self.efuse.ram.read(EFUSE_RD_REPEAT_DATA1) >> 16) & 3;
+        self.rtc.rwdt_stage0_shift = 1 + wdt_delay_sel;
     }
 
     /// A timer-group watchdog that reached RESET_SYSTEM resets the chip through the same request

@@ -23,7 +23,10 @@ pub struct RtcCntl { pub ram: RegRam, pub slow_ticks: u64, pub time_latch: u64, 
                      wdt_base: u32, wdt: WatchdogStages, wdt_unlocked: bool,
                      /// S3 only: the SENS block at +0x800 converts on SAR_MEAS1_START (see `sens_meas`); the chip refreshes
                      /// `now_cycles` before each access so a waveform source is sampled at the right emulated time.
-                     pub sens_adc: bool, pub analog: crate::analog::AnalogInputs, pub now_cycles: u64 }
+                     pub sens_adc: bool, pub analog: crate::analog::AnalogInputs, pub now_cycles: u64,
+                     /// Stage 0's timeout is WDTCONFIG1 << this. 0 on chips without the implicit
+                     /// multiplier; on S3 the chip keeps it at 1 + eFuse WDT_DELAY_SEL.
+                     pub rwdt_stage0_shift: u32 }
 impl RtcCntl {
     pub fn preset_after_bootloader(&mut self) { self.ram.write(0xc0, 0xFFD7_0028); self.ram.write(0xc4, 0xFF0F_00F0); }
     fn request_reset(&mut self, cause: u32) { if !self.sw_reset { self.sw_reset = true; self.reset_cause = cause; } }
@@ -31,7 +34,8 @@ impl RtcCntl {
     pub fn wdt_tick(&mut self, ticks: u64) {
         let conf0 = self.ram.read(self.wdt_base);
         if conf0 & (1 << 31) == 0 { return; }
-        let timeouts: [u64; 4] = std::array::from_fn(|stage| self.ram.read(self.wdt_base + 4 + 4 * stage as u32) as u64);
+        let mut timeouts: [u64; 4] = std::array::from_fn(|stage| self.ram.read(self.wdt_base + 4 + 4 * stage as u32) as u64);
+        timeouts[0] <<= self.rwdt_stage0_shift;
         let actions: [u32; 4] = std::array::from_fn(|stage| (conf0 >> (28 - 3 * stage as u32)) & 7);
         let (mut int, mut cause) = (false, None);
         self.wdt.advance(ticks, 1, timeouts, actions, RWDT_POLICY, |_, action| match action {
@@ -48,7 +52,7 @@ impl RtcCntl {
     pub fn new_c3() -> Self { Self::with_wdt_base(0x90) }
     pub fn with_wdt_base(wdt_base: u32) -> Self {
         let mut r = RtcCntl { ram: RegRam::new(), slow_ticks: 0, time_latch: 0, sw_reset: false, reset_cause: RST_POWERON, wdt_base, wdt: WatchdogStages::default(), wdt_unlocked: false,
-                              sens_adc: false, analog: crate::analog::AnalogInputs::new(240_000_000), now_cycles: 0 };
+                              sens_adc: false, analog: crate::analog::AnalogInputs::new(240_000_000), now_cycles: 0, rwdt_stage0_shift: 0 };
         r.ram.write(0x38, 1 | (1 << 6));           // RESET_STATE: reset cause POWERON for both CPUs
         r.ram.write(0x74, 0);                        // CLK_CONF
         r
