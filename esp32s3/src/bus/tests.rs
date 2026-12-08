@@ -1909,3 +1909,64 @@ fn strict_mode_reports_unmodelled_registers_except_in_tolerated_blocks() {
     let fault = bus.periph.misc.strict_fault.take().expect("an unmodelled read must be reported");
     assert!(fault.contains("ASSIST_DEBUG+0x05c"), "{fault}");
 }
+
+/// The interrupt watchdog as ESP-IDF v5.5.4 arms TIMG1's MWDT (int_wdt.c): 500 µs ticks, stage 0
+/// INT after 300 ms, stage 1 RESET_SYSTEM after 600 ms. The WDT interrupt reaches source 55
+/// (TG1_WDT) and the reset asks for TG1WDT_SYS_RESET (8).
+#[test]
+fn timer_group_watchdog_interrupts_then_resets_the_system() {
+    const TIMG1: u32 = 0x6002_0000;
+    const CYCLES_PER_MS: u64 = crate::periph::CPU_HZ / 1000;
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.write32(0x6001_f048, 0).unwrap();   // clear TIMG0's flash-boot protection, as a bootloader does
+    for (off, v) in [(0x48, 0), (0x4c, 40_000 << 16), (0x50, 600), (0x54, 1_200), (0x70, 1 << 2), (0x48, 1 << 31 | 1 << 29 | 3 << 27), (0x64, 0)] {
+        bus.write32(TIMG1 + off, v).unwrap();
+    }
+    let tg1_wdt = |bus: &SocBus| bus.periph.source_status()[crate::periph::SRC_TG1_WDT / 32] & (1 << (crate::periph::SRC_TG1_WDT % 32)) != 0;
+    bus.periph.tick(299 * CYCLES_PER_MS);
+    assert!(!tg1_wdt(&bus));
+    bus.periph.tick(CYCLES_PER_MS);
+    assert!(tg1_wdt(&bus), "stage 0 raises the WDT interrupt");
+    assert_eq!(bus.read32(TIMG1 + 0x78).unwrap(), 1 << 2, "INT_ST.WDT");
+    bus.write32(TIMG1 + 0x7c, 1 << 2).unwrap();
+    assert!(!tg1_wdt(&bus), "INT_CLR clears it");
+    bus.periph.tick(599 * CYCLES_PER_MS);
+    assert!(!bus.periph.rtc.sw_reset);
+    bus.periph.tick(CYCLES_PER_MS);
+    assert!(bus.periph.rtc.sw_reset);
+    assert_eq!(bus.periph.rtc.reset_cause, 8);
+}
+
+#[test]
+fn an_unmodelled_watchdog_behaviour_stops_a_strict_run() {
+    const TIMG0: u32 = 0x6001_f000;
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.periph.misc.strict = true;
+    bus.write32(TIMG0 + 0x50, 0).unwrap();
+    bus.write32(TIMG0 + 0x48, 1 << 31 | 1 << 29).unwrap();   // stage 0 INT with a zero timeout
+    bus.periph.tick(1_000);
+    let fault = bus.periph.misc.strict_fault.take().expect("a zero timeout is not modelled");
+    assert!(fault.contains("TIMG0 watchdog: stage 0 has a zero timeout"), "{fault}");
+    assert!(!bus.periph.rtc.sw_reset);
+}
+
+#[test]
+fn a_watchdog_cpu_reset_is_queued_for_the_selected_cores_only() {
+    const TIMG1: u32 = 0x6002_0000;
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.write32(TIMG1 + 0x50, 10).unwrap();
+    bus.write32(TIMG1 + 0x48, 1 << 31 | 2 << 29 | 1 << 12).unwrap();   // stage 0 RESET_CPU, APPCPU only
+    bus.periph.tick(1_000);
+    assert!(esp_soc::SocBus::sw_reset(&bus), "the scheduler stops for it");
+    assert!(!bus.periph.rtc.sw_reset, "not a chip reset");
+    assert_eq!(esp_soc::SocBus::take_core_resets(&mut bus), 0b10);
+    let state = bus.periph.rtc.ram.read(0x38);
+    assert_eq!((state & 0x3f, state >> 6 & 0x3f), (1, 0x11), "APPCPU reports TG1WDT_CPU_RESET; PROCPU keeps POWERON");
+    assert!(!esp_soc::SocBus::sw_reset(&bus), "taken once");
+
+    // A chip reset pending at the same time resets every core: nothing is left for single cores.
+    bus.write32(TIMG1 + 0x60, 1).unwrap();
+    bus.periph.tick(1_000);
+    bus.periph.rtc.sw_reset = true;
+    assert_eq!(esp_soc::SocBus::take_core_resets(&mut bus), 0);
+}

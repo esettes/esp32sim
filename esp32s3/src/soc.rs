@@ -196,7 +196,8 @@ impl esp_soc::SocBus for SocBus {
         self.periph.misc.log_all = self.debug.has("mmio");
         cause
     }
-    fn sw_reset(&self) -> bool { self.periph.rtc.sw_reset }
+    fn sw_reset(&self) -> bool { self.periph.rtc.sw_reset || self.periph.core_resets.iter().any(Option::is_some) }
+    fn take_core_resets(&mut self) -> u32 { self.periph.take_core_resets() }
     fn request_reset(&mut self, cause: u32) { self.periph.rtc.sw_reset = true; self.periph.rtc.reset_cause = cause; }
     fn reset_cause(&self) -> u32 { self.periph.rtc.reset_cause }
     fn last_fault(&self) -> Option<(u32, bool)> { self.last_fault }

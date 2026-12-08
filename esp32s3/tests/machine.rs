@@ -319,6 +319,30 @@ fn core1_runs_when_released() {
     assert_eq!(m.cores[1].prid, 0xABAB);
 }
 
+/// A timer-group watchdog's RESET_CPU on PROCPU sends core 0 back to the reset vector while core
+/// 1 runs on, the run continues, and the timer group keeps its configuration (as on the watch).
+#[test]
+fn a_watchdog_cpu_reset_restarts_one_core_and_the_run_goes_on() {
+    const TIMG0: u32 = 0x6001_f000;
+    const CONFIG0: u32 = 1 << 31 | 2 << 29 | 1 << 13;   // stage 0 RESET_CPU, PROCPU only
+    let mut m = machine();
+    park(&mut m, 0, IRAM, &SPIN);
+    esp_soc::SocBus::load_bytes(&mut m.bus, RESET, &SPIN).unwrap();
+    m.bus.write32(0x600c_0000, 0b010).unwrap();                // release core 1
+    m.max_cycles = 64 * 10;
+    m.run(u64::MAX);
+    park(&mut m, 1, IRAM, &SPIN);
+    m.bus.write32(TIMG0 + 0x50, 1_000).unwrap();
+    m.bus.write32(TIMG0 + 0x48, CONFIG0).unwrap();
+    m.max_cycles = m.bus.cycles + 20_000;
+    assert!(matches!(m.run(u64::MAX), Stop::Halted), "a core reset does not end the run");
+    assert_eq!(m.cores[0].pc(), RESET, "core 0 was reset");
+    assert_eq!(m.cores[1].pc(), IRAM, "core 1 was not");
+    let state = m.bus.read32(0x6000_8038).unwrap();
+    assert_eq!((state & 0x3f, state >> 6 & 0x3f), (0x0b, 1), "TG0WDT_CPU_RESET on PROCPU only");
+    assert_eq!(m.bus.read32(TIMG0 + 0x48).unwrap(), CONFIG0, "the timer group is not reset");
+}
+
 #[test]
 fn browser_offchip_blocks_are_single_core_scheduler_transactions() {
     let mut m = machine64();
