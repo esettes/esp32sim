@@ -1895,22 +1895,49 @@ fn spi2_dma_rx_scatters_miso_through_the_gdma_in_channel() {
 #[test]
 fn strict_mode_reports_unmodelled_registers_except_in_tolerated_blocks() {
     const ASSIST_DEBUG: u32 = 0x600c_e05c;
-    const SENSITIVE: u32 = 0x600c_1004;
+    const APB_CTRL: u32 = 0x6002_6000;
     let mut bus = SocBus::new(1024, 1024, [0; 6]);
     bus.write32(ASSIST_DEBUG, 1).unwrap();
     assert_eq!(bus.read32(ASSIST_DEBUG).unwrap(), 1, "without strict mode the register RAM answers");
     assert!(bus.periph.misc.strict_fault.is_none());
 
     bus.periph.misc.strict = true;
-    bus.periph.misc.strict_tolerated = vec![0xc1];
-    bus.write32(SENSITIVE, 0x20).unwrap();
-    assert_eq!(bus.read32(SENSITIVE).unwrap(), 0x20);
-    assert_eq!(bus.periph.misc.tolerated_counts.get(&0xc1), Some(&(1, 1)));
+    bus.periph.misc.strict_tolerated = vec![0x26];
+    bus.write32(APB_CTRL, 0x20).unwrap();
+    assert_eq!(bus.read32(APB_CTRL).unwrap(), 0x20);
+    assert_eq!(bus.periph.misc.tolerated_counts.get(&0x26), Some(&(1, 1)));
     assert!(bus.periph.misc.strict_fault.is_none());
 
     bus.read32(ASSIST_DEBUG).unwrap();
     let fault = bus.periph.misc.strict_fault.take().expect("an unmodelled read must be reported");
     assert!(fault.contains("ASSIST_DEBUG+0x05c"), "{fault}");
+}
+
+/// SENSITIVE is modelled where firmware touches it: the cache bank assignment answers with the
+/// reset values measured on the watch and accepts the layout the memory map reproduces; another
+/// layout, or any register the model does not decode, stops a strict run.
+#[test]
+fn strict_sensitive_block_decodes_the_cache_bank_assignment_only() {
+    const CONNECT_1: u32 = 0x600c_1004;
+    const USAGE_1: u32 = 0x600c_1014;
+    const RETENTION_DISABLE: u32 = 0x600c_1024;
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.periph.misc.strict = true;
+    assert_eq!((bus.read32(CONNECT_1).unwrap(), bus.read32(USAGE_1).unwrap()), (0xff, 0x7ff));
+    for (addr, v) in [(CONNECT_1, 0x2f), (USAGE_1, 0x7f7), (CONNECT_1, 0x21), (USAGE_1, 0x7f6)] {
+        bus.write32(addr, v).unwrap();
+    }
+    assert!(bus.periph.misc.strict_fault.is_none(), "{:?}", bus.periph.misc.strict_fault);
+
+    bus.write32(CONNECT_1, 0x29).unwrap();   // a 32 KiB instruction cache
+    let fault = bus.periph.misc.strict_fault.take().expect("an unmodelled cache layout must be reported");
+    assert!(fault.contains("CACHE_DATAARRAY_CONNECT_1 = 0x29"), "{fault}");
+
+    assert_eq!(bus.read32(0x600c_100c).unwrap(), 1, "APB_PERIPHERAL_ACCESS_1 reads as measured");
+    assert!(bus.periph.misc.strict_fault.is_none());
+    bus.read32(RETENTION_DISABLE).unwrap();
+    let fault = bus.periph.misc.strict_fault.take().expect("an undecoded SENSITIVE register must be reported");
+    assert!(fault.contains("SENSITIVE+0x024"), "{fault}");
 }
 
 /// The interrupt watchdog as ESP-IDF v5.5.4 arms TIMG1's MWDT (int_wdt.c): 500 µs ticks, stage 0

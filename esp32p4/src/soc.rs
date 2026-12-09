@@ -204,7 +204,7 @@ impl esp_soc::SocBus for SocBus {
         p.ana_mst.ana = std::mem::take(&mut old.ana_mst.ana);
         p.cycle_base = self.cycles;
         p.efuse = old.efuse;
-        p.misc.log_unknown = old.misc.log_unknown;
+        p.misc.keep_run_settings(&mut old.misc);
         p.usb.connected = old.usb.connected;
         p.lp = old.lp;
         p.lp.sw_reset = false;

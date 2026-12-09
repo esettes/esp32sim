@@ -190,7 +190,7 @@ impl esp_soc::SocBus for SocBus {
         p.rtc.analog.set_stream_clock_offset(self.cycles); // ticks flushed; the new peripheral clock starts at zero
         p.gpio.restore_external(&old.gpio);
         p.gpio.strap = old.gpio.strap;
-        p.misc.log_unknown = old.misc.log_unknown;
+        p.misc.keep_run_settings(&mut old.misc);
         p.spi0.jedec = old.spi0.jedec; p.spi1.jedec = old.spi1.jedec;   // the flash chip is not reset: its ID keeps the --flash-mb capacity
         // Nor is the octal flash (it stays in its OPI mode until the ROM
         // resets it) or the PSRAM (MR2 is read-only and keeps its density).

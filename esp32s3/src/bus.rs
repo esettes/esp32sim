@@ -592,7 +592,10 @@ impl SocBus {
             self.spi3_pins = self.board.uses_spi_pins().then(|| self.periph.spi3_pins());
         }
         self.periph.write32(a, v);
-        if a & !0xfff == PERIPH_BASE + 0xc1_000 && self.periph.pms.take_config_changed() { self.pms_reconfigured(); }
+        if a & !0xfff == PERIPH_BASE + 0xc1_000 {
+            if self.periph.pms.take_config_changed() { self.pms_reconfigured(); }
+            self.periph.report_sram_usage();
+        }
         if matches!(a & !0xfff, 0x6000_4000 | 0x6000_9000) && self.board.uses_gpio_waveform() {
             self.board.gpio_waveform_at(self.cycles, esp_soc::pins::ChipPins::S3.routes(&self.periph.gpio, &self.periph.io_mux));
         }

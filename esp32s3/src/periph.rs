@@ -316,6 +316,10 @@ impl Device for crate::pms::Pms {
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { crate::pms::Pms::write(self, off, v); WriteEffect::NONE }
     fn irq_sources(&self) -> u64 { crate::pms::Pms::irq_sources(self) }
 }
+impl Device for crate::sram_usage::SramUsage {
+    fn read(&mut self, off: u32) -> u32 { crate::sram_usage::SramUsage::read(self, off) }
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect { crate::sram_usage::SramUsage::write(self, off, v); WriteEffect::NONE }
+}
 impl Device for Wdev {
     fn read(&mut self, off: u32) -> u32 { Wdev::read(self, off) }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { Wdev::write(self, off, v); WriteEffect::NONE }
@@ -353,6 +357,7 @@ pub struct Peripherals {
     pub system: SystemRegs,
     pub extmem: Extmem,
     pub pms: crate::pms::Pms,
+    pub sram_usage: crate::sram_usage::SramUsage,
     pub spi0: SpiMem,
     pub spi1: SpiMem,
     pub i2c: [crate::i2c::I2c; 2],
@@ -408,7 +413,10 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), 
     0x07 "EFUSE" (efuse) => [];
     0xc0 "SYSTEM" (system) => [SRC_FROM_CPU0, SRC_FROM_CPU0 + 1, SRC_FROM_CPU0 + 2, SRC_FROM_CPU0 + 3];
     0xc4 "EXTMEM" (extmem) => [SRC_CACHE_IA];
-    // SENSITIVE: only the CPU permission control (`pms::DECODED`); the other offsets are not modelled.
+    // SENSITIVE: the cache bank assignment and its neighbours (`sram_usage`, +0x000..+0x020) and
+    // the CPU permission control (`pms::DECODED`); the other offsets are not modelled and stop a
+    // strict run.
+    0xc1 "SENSITIVE" (sram_usage) @ 0x000..=0x020 => [];
     0xc1 "SENSITIVE" (pms) @ 0xc0..=0x120 => [PMS_SOURCES[0][0], PMS_SOURCES[0][1], PMS_SOURCES[0][2], PMS_SOURCES[1][0], PMS_SOURCES[1][1], PMS_SOURCES[1][2]];
     0xc1 "SENSITIVE" alias (pms) @ 0x124..=0x124 => [];
     0xc1 "SENSITIVE" alias (pms) @ 0x148..=0x14c => [];
@@ -478,7 +486,7 @@ impl Peripherals {
         Peripherals {
             usb: UsbSerialJtag::new(CPU_HZ), uart: [Uart::new(UartLayout::S3), Uart::new(UartLayout::S3), Uart::new(UartLayout::S3)], systimer: Systimer::new(),
             timg: [TimerGroup::with_mwdt(0), TimerGroup::with_mwdt(1)], intmatrix: IntMatrix::new(), gpio: Gpio::new(), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: Self::new_rtc(),
-            efuse: Efuse::new(mac), system: SystemRegs::new(0x30), extmem: Extmem::new(), pms: crate::pms::Pms::new(), spi0: SpiMem::new(false), spi1: SpiMem::new(true),
+            efuse: Efuse::new(mac), system: SystemRegs::new(0x30), extmem: Extmem::new(), pms: crate::pms::Pms::new(), sram_usage: crate::sram_usage::SramUsage::new(), spi0: SpiMem::new(false), spi1: SpiMem::new(true),
             i2c: [crate::i2c::I2c::new(), crate::i2c::I2c::new()], lcd_cam: LcdCam::new(), spi2: GpSpi::new().diverting_dma_rx(), spi3: GpSpi::with_host(3).diverting_dma_rx(), pcnt: Pcnt::new(), wifi: WifiMac::new(CPU_HZ), fe: FeIq { word: 0 },
             aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ),
             io_mux: RegRam::new(), misc: Misc::new(), fake_reads: std::env::var("ESP_EMU_FAKE_READ").ok().map(|v| v.split(',').filter_map(|e| { let mut p = e.split(':'); let a = u32::from_str_radix(p.next()?.trim_start_matches("0x"), 16).ok()?; let o = u32::from_str_radix(p.next().unwrap_or("0").trim_start_matches("0x"), 16).ok()?; let m = u32::from_str_radix(p.next().unwrap_or("ffffffff").trim_start_matches("0x"), 16).ok()?; Some((a, (o, m))) }).collect()).unwrap_or_default(),
@@ -512,6 +520,15 @@ impl Peripherals {
     pub fn uart_pin_input(&mut self, input: &esp_soc::uart::UartInput) {
         let routes: [_; 3] = std::array::from_fn(|port| self.uart_route(port));
         esp_soc::uart::uart_pin_input(&mut self.uart, input, &routes);
+    }
+
+    /// Report a cache bank assignment the memory map does not reproduce (`sram_usage`), after a
+    /// write to the SENSITIVE block. Called by the bus, not by `write32`: every MMIO write goes
+    /// through `write32`, and an extra test there slowed MMIO-bound runs measurably.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn report_sram_usage(&mut self) {
+        if let Some(what) = self.sram_usage.take_unsupported() { self.misc.unmodelled("sram-usage", what, "the register keeps the value; the memory map does not change"); }
     }
 
     pub fn read32(&mut self, addr: u32) -> u32 {
@@ -565,6 +582,7 @@ impl Peripherals {
             0x03 => { if off == 0 { return false; } self.spi0.regs.write(off, v) }
             0x0e => self.i2c_mst.ram.write(off, v),
             0xc1 if crate::pms::DECODED.iter().any(|&(lo, hi)| (lo..=hi).contains(&off)) => self.pms.write(off, v),
+            0xc1 if off <= crate::sram_usage::LAST => self.sram_usage.write(off, v),
             0x26 | 0xc1 => self.misc.generic.entry(block).or_default().write(off, v),
             _ => return false,
         }
