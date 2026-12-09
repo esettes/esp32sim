@@ -405,6 +405,25 @@ fn reboot_keeps_what_silicon_keeps() {
     assert!(!m.dump_regs().contains("core1:"), "core 1 is back in reset");
 }
 
+/// Strict mode belongs to the run, not to the guest's devices: a chip reset keeps it, with its
+/// declared tolerances and the accesses they have counted.
+#[test]
+fn reboot_keeps_strict_mode() {
+    const APB_CTRL: u32 = 0x6002_6000;
+    const ASSIST_DEBUG: u32 = 0x600c_e05c;
+    let mut m = machine();
+    m.bus.periph.misc.strict = true;
+    m.bus.periph.misc.strict_tolerated = vec![0x26];
+    m.bus.write32(APB_CTRL, 1).unwrap();
+    m.bus.periph.rtc.reset_cause = esp_periph::RST_SW_CPU;
+    m.reboot();
+    m.bus.read32(APB_CTRL).unwrap();
+    assert_eq!(m.bus.periph.misc.tolerated_counts.get(&0x26), Some(&(1, 1)), "counted before and after the reset");
+    assert!(m.bus.periph.misc.strict_fault.is_none());
+    m.bus.read32(ASSIST_DEBUG).unwrap();
+    assert!(m.bus.periph.misc.strict_fault.is_some(), "an unmodelled register after a reset still stops a strict run");
+}
+
 /// The PSRAM array size sets MR2's density (ESP-IDF sizes the octal PSRAM from
 /// it alone), in the bus constructor and in `set_psram_size`; 2 MB (quad PSRAM) has no octal code
 /// and keeps the reset value.

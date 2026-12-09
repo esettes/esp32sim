@@ -77,6 +77,15 @@ impl Misc {
             eprintln!("[{area}] PERMISSIVE: {what}; {instead}");
         }
     }
+    /// Carry the run's own settings from `old`, the dispatch state before a chip reset, into
+    /// this fresh one: logging, strict mode, its tolerances and the counts they have taken. A
+    /// chip reset resets the guest's devices, not the way the host runs it.
+    pub fn keep_run_settings(&mut self, old: &mut Misc) {
+        self.log_unknown = old.log_unknown;
+        self.strict = old.strict;
+        self.strict_tolerated = std::mem::take(&mut old.strict_tolerated);
+        self.tolerated_counts = std::mem::take(&mut old.tolerated_counts);
+    }
     pub fn new() -> Misc { Misc { generic: HashMap::new(), active_optional: Vec::new(), optional_sources: [0; 4], seen: HashSet::new(), log_unknown: false, log_all: false, cur_pc: 0, mmio_log: None, strict: false, strict_tolerated: Vec::new(), tolerated_counts: HashMap::new(), strict_fault: None } }
 }
 impl Default for Misc { fn default() -> Self { Self::new() } }
