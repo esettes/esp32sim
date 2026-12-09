@@ -2,6 +2,7 @@ pub mod board;
 pub mod bus;
 pub mod periph;
 pub mod pms;
+pub mod sram_usage;
 pub mod i2c;
 pub mod soc;
 mod sleep;
