@@ -36,14 +36,17 @@ pub struct SpiFrame {
     /// SCLK frequency from SPI_CLOCK, with the 80 MHz source clock `wire_source_cycles`
     /// assumes (0 if the divider fields are invalid).
     pub clock_hz: u32,
-    /// MISC.CS_KEEP_ACTIVE (bit 30): the hardware chip select stays low after this transaction,
+    /// MISC.CS_KEEP_ACTIVE (bit 30, SPI_CS_KEEP_ACTIVE_S in ESP-IDF v5.5.4
+    /// soc/esp32s3/register/soc/spi_reg.h): the hardware chip select stays low after this transaction,
     /// so the next one continues the same selection (S3 TRM SPI_MISC_REG; IDF
     /// `spi_ll_master_keep_cs`, used by `SPI_TRANS_CS_KEEP_ACTIVE`, e.g. esp_lcd's command then
     /// parameter transactions).
     pub cs_keep_active: bool,
     /// Lines used by the command, address and MOSI data phases: 1, 2, 4 or 8 (CTRL.FCMD_DUAL/
     /// QUAD/OCT, CTRL.FADDR_DUAL/QUAD/OCT, USER.FWRITE_DUAL/QUAD/OCT; S3 TRM SPI_CTRL_REG and
-    /// SPI_USER_REG), or 0 when the phase is absent. A device can check them against its
+    /// SPI_USER_REG; bits as in ESP-IDF v5.5.4 soc/esp32s3/register/soc/spi_reg.h:
+    /// SPI_FCMD_OCT/QUAD/DUAL_S 10/9/8, SPI_FADDR_* 7/6/5, SPI_FWRITE_* 14/13/12), or 0 when
+    /// the phase is absent. A device can check them against its
     /// datasheet's wire format, e.g. a QSPI display taking the instruction on one line only.
     pub command_lanes: u8,
     pub address_lanes: u8,
