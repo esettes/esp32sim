@@ -36,7 +36,26 @@ pub struct SpiFrame {
     /// SCLK frequency from SPI_CLOCK, with the 80 MHz source clock `wire_source_cycles`
     /// assumes (0 if the divider fields are invalid).
     pub clock_hz: u32,
+    /// MISC.CS_KEEP_ACTIVE (bit 30): the hardware chip select stays low after this transaction,
+    /// so the next one continues the same selection (S3 TRM SPI_MISC_REG; IDF
+    /// `spi_ll_master_keep_cs`, used by `SPI_TRANS_CS_KEEP_ACTIVE`, e.g. esp_lcd's command then
+    /// parameter transactions).
+    pub cs_keep_active: bool,
+    /// Lines used by the command, address and MOSI data phases: 1, 2, 4 or 8 (CTRL.FCMD_DUAL/
+    /// QUAD/OCT, CTRL.FADDR_DUAL/QUAD/OCT, USER.FWRITE_DUAL/QUAD/OCT; S3 TRM SPI_CTRL_REG and
+    /// SPI_USER_REG), or 0 when the phase is absent. A device can check them against its
+    /// datasheet's wire format, e.g. a QSPI display taking the instruction on one line only.
+    pub command_lanes: u8,
+    pub address_lanes: u8,
+    pub write_lanes: u8,
+    /// Bytes of `GpSpiTransfer::tx` that the command and address phases sent, in that order
+    /// before the MOSI data (0 when the phase is absent).
+    pub command_bytes: u8,
+    pub address_bytes: u8,
 }
+
+/// Lines of a phase from its OCT/QUAD/DUAL mode bits.
+fn lanes(oct: bool, quad: bool, dual: bool) -> u8 { if oct { 8 } else if quad { 4 } else if dual { 2 } else { 1 } }
 
 /// One complete transfer waiting for the board attached to a GP-SPI host.
 pub struct GpSpiTransfer {
@@ -104,13 +123,17 @@ impl GpSpi {
         let data_bits = (self.regs.read(0x1c) & 0x3ffff) + 1;
         self.dma_tx_pending = None;
         let mut tx = Vec::new();
+        let mut command_bytes = 0;
+        let mut address_bytes = 0;
         if user & (1 << 31) != 0 {                                        // command phase, LSB byte first
             let n = (((user2 >> 28) & 0xf) + 1).div_ceil(8); let c = user2 & 0xffff;
             for i in 0..n { tx.push((c >> (8 * i)) as u8); }
+            command_bytes = n as u8;
         }
         if user & (1 << 30) != 0 {                                        // address phase, MSB first from the top of ADDR
             let bits = (user1 >> 27) + 1; let n = bits.div_ceil(8); let a = self.regs.read(0x04);
             for i in 0..n { tx.push((a >> (24 - 8 * i)) as u8); }
+            address_bytes = n as u8;
         }
         let mut data_len = 0;
         if user & (1 << 27) != 0 {                                        // MOSI data phase from W0.. (or W8.. with HIGHPART)
@@ -127,7 +150,8 @@ impl GpSpi {
         let rx_len = if user & (1 << 28) != 0 { data_bits.div_ceil(8) as usize } else { 0 };
         let rx_word_base = if user & (1 << 24) != 0 { 8 } else { 0 };
         let ctrl = self.regs.read(0x08);
-        let idle_high = self.regs.read(0x20) & (1 << 29) != 0;
+        let misc = self.regs.read(0x20);
+        let idle_high = misc & (1 << 29) != 0;
         let out_edge = user & (1 << 9) != 0;
         let frame = SpiFrame {
             full_duplex: user & 1 != 0,
@@ -139,6 +163,12 @@ impl GpSpi {
                 let clock = self.regs.read(0x0c);
                 if clock & (1 << 31) != 0 { 80_000_000 } else { 80_000_000 / ((((clock >> 18) & 15) + 1) * (((clock >> 12) & 63) + 1)) }
             },
+            cs_keep_active: misc & (1 << 30) != 0,
+            command_lanes: if user & (1 << 31) != 0 { lanes(ctrl & (1 << 10) != 0, ctrl & (1 << 9) != 0, ctrl & (1 << 8) != 0) } else { 0 },
+            address_lanes: if user & (1 << 30) != 0 { lanes(ctrl & (1 << 7) != 0, ctrl & (1 << 6) != 0, ctrl & (1 << 5) != 0) } else { 0 },
+            write_lanes: if user & (1 << 27) != 0 { lanes(user & (1 << 14) != 0, user & (1 << 13) != 0, user & (1 << 12) != 0) } else { 0 },
+            command_bytes,
+            address_bytes,
         };
         self.pending = Some(GpSpiTransfer { tx, rx_len, frame, data_len, rx_word_base });
     }
@@ -155,7 +185,7 @@ impl GpSpi {
         let divider = if clock & (1 << 31) != 0 { 1 } else {
             (((clock >> 18) & 15) + 1) * (((clock >> 12) & 63) + 1)
         };
-        let lanes = |oct, quad, dual| if oct { 8u64 } else if quad { 4 } else if dual { 2 } else { 1 };
+        let lanes = |oct, quad, dual| u64::from(lanes(oct, quad, dual));
         let mut clocks = 0;
         if user & (1 << 31) != 0 {
             clocks += u64::from(((self.regs.read(0x18) >> 28) & 15) + 1)
@@ -257,7 +287,7 @@ mod tests {
         spi.write(0x10, (1 << 27) | (1 << 28) | 1 | (1 << 9));
         spi.write(0x00, 1 << 24);
         let transfer = spi.take_transfer().unwrap();
-        assert_eq!(transfer.frame, SpiFrame { full_duplex: true, mode: 1, lsb_first_write: false, lsb_first_read: false, dummy_cycles: 0, clock_hz: 80_000_000 });
+        assert_eq!(transfer.frame, SpiFrame { full_duplex: true, mode: 1, lsb_first_write: false, lsb_first_read: false, dummy_cycles: 0, clock_hz: 80_000_000, cs_keep_active: false, command_lanes: 0, address_lanes: 0, write_lanes: 1, command_bytes: 0, address_bytes: 0 });
         spi.finish_transfer(transfer, &[0, 0]);
         spi.write(0x20, 1 << 29);
         spi.write(0x0c, (3 << 18) | (9 << 12)); // 80 MHz / (4 * 10)
@@ -266,7 +296,40 @@ mod tests {
         spi.write(0x14, 7);
         spi.write(0x00, 1 << 24);
         let transfer = spi.take_transfer().unwrap();
-        assert_eq!(transfer.frame, SpiFrame { full_duplex: false, mode: 3, lsb_first_write: true, lsb_first_read: false, dummy_cycles: 8, clock_hz: 2_000_000 });
+        assert_eq!(transfer.frame, SpiFrame { full_duplex: false, mode: 3, lsb_first_write: true, lsb_first_read: false, dummy_cycles: 8, clock_hz: 2_000_000, cs_keep_active: false, command_lanes: 0, address_lanes: 0, write_lanes: 1, command_bytes: 0, address_bytes: 0 });
+    }
+
+    #[test]
+    fn a_transfer_reports_whether_the_chip_select_stays_low() {
+        let mut spi = GpSpi::new();
+        spi.write(0x1c, 7);
+        spi.write(0x10, 1 << 27);
+        spi.write(0x20, 1 << 30); // MISC.CS_KEEP_ACTIVE
+        spi.write(0x00, 1 << 24);
+        let transfer = spi.take_transfer().unwrap();
+        assert!(transfer.frame.cs_keep_active);
+        spi.finish_transfer(transfer, &[]);
+        spi.write(0x20, 0);
+        spi.write(0x00, 1 << 24);
+        assert!(!spi.take_transfer().unwrap().frame.cs_keep_active);
+    }
+
+    #[test]
+    fn a_transfer_reports_the_lines_of_each_phase() {
+        let mut spi = GpSpi::new();
+        spi.write(0x1c, 15);
+        spi.write(0x10, (1 << 31) | (1 << 30) | (1 << 27) | (1 << 13)); // quad MOSI data
+        spi.write(0x18, 7 << 28);
+        spi.write(0x14, 23 << 27);
+        spi.write(0x00, 1 << 24);
+        let transfer = spi.take_transfer().unwrap();
+        assert_eq!((transfer.frame.command_lanes, transfer.frame.address_lanes, transfer.frame.write_lanes), (1, 1, 4));
+        assert_eq!((transfer.frame.command_bytes, transfer.frame.address_bytes), (1, 3));
+        spi.finish_transfer(transfer, &[]);
+        spi.write(0x08, (1 << 9) | (1 << 6)); // FCMD_QUAD and FADDR_QUAD
+        spi.write(0x00, 1 << 24);
+        let transfer = spi.take_transfer().unwrap();
+        assert_eq!((transfer.frame.command_lanes, transfer.frame.address_lanes, transfer.frame.write_lanes), (4, 4, 4));
     }
 
     #[test]
