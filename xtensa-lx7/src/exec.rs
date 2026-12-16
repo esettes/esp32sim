@@ -90,6 +90,11 @@ impl Cpu {
     pub(crate) fn check_overflow(&mut self, max_ar: u8) -> Option<Trap> {
         if max_ar < 4 || !self.woe() || self.excm() { return None; }
         let w = (max_ar / 4) as u32;
+        // The frames n = 1..=w after WINDOWBASE, rotated down to bits 0..w: one test instead of
+        // the loop below in the usual case, where none of them is live.
+        let ws = self.windowstart & 0xffff;
+        let ahead = ((ws | (ws << NUM_WINDOWS)) >> ((self.windowbase + 1) & (NUM_WINDOWS - 1))) & ((1 << w) - 1);
+        if ahead == 0 { return None; }
         for n in 1..=w {
             if self.windowstart & bit(self.windowbase + n) != 0 {
                 let old = self.windowbase;
@@ -197,7 +202,24 @@ impl Cpu {
 
 #[cfg(test)]
 mod tests {
-    use super::Cpu;
+    use super::{bit, Cpu};
+    use crate::state::ps;
+
+    /// The rotated-mask test in `check_overflow` finds a live frame among the next 1..=3 exactly
+    /// when the per-frame loop does, for every WINDOWBASE and WINDOWSTART (upper bits included).
+    #[test]
+    fn window_overflow_check_agrees_with_the_frame_loop() {
+        let mut cpu = Cpu::default();
+        for windowbase in 0..16u32 {
+            for windowstart in (0..=0xffffu32).chain([0x1_0000, 0xffff_0000]) {
+                for max_ar in 0..16u8 {
+                    let reference = max_ar >= 4 && (1..=(max_ar / 4) as u32).any(|n| windowstart & bit(windowbase + n) != 0);
+                    (cpu.windowbase, cpu.windowstart, cpu.ps) = (windowbase, windowstart, ps::WOE);
+                    assert_eq!(cpu.check_overflow(max_ar).is_some(), reference, "wb {windowbase} ws {windowstart:#x} max_ar {max_ar}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn lx6_dfp_context_registers_round_trip() {
