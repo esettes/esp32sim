@@ -81,12 +81,22 @@ pub struct Mwdt {
     pub unverified: Option<String>,
     /// Counting stopped at that behaviour, until the next feed or the watchdog's re-enabling.
     halted: bool,
+    /// APB ticks `tick` has counted but not yet handed to `stages` (see `tick`).
+    pending: u64,
+    /// `tick` was called since `stages` last advanced.
+    pending_calls: bool,
+    /// APB ticks from the last advance of `stages` until they next have something to report
+    /// (`WatchdogStages::ticks_to_expiry`), or `None` when every tick must advance them.
+    quiet: Option<u64>,
 }
 
 impl Mwdt {
     pub fn new(group: usize) -> Self {
-        Mwdt { group, config0: CONFIG0_RESET, prescale: 1, hold: HOLD_RESET, key: MWDT_KEY, stages: WatchdogStages::default(),
-               int_pending: false, reset_request: None, cpu_reset_request: 0, unverified: None, halted: false }
+        let mut w = Mwdt { group, config0: CONFIG0_RESET, prescale: 1, hold: HOLD_RESET, key: MWDT_KEY, stages: WatchdogStages::default(),
+                           int_pending: false, reset_request: None, cpu_reset_request: 0, unverified: None, halted: false,
+                           pending: 0, pending_calls: false, quiet: None };
+        w.refresh_quiet();
+        w
     }
 
     fn unlocked(&self) -> bool { self.key == MWDT_KEY }
@@ -126,6 +136,13 @@ impl Mwdt {
     }
 
     pub fn write(&mut self, off: u32, v: u32) {
+        // The stages must see the ticks counted so far under the configuration they ran with.
+        self.catch_up();
+        self.write_register(off, v);
+        self.refresh_quiet();
+    }
+
+    fn write_register(&mut self, off: u32, v: u32) {
         if off == 0x64 { self.key = v; return; }
         // "If the register contains a different value than its reset value, write protection is
         // enabled" (timer_group_reg.h, TIMG_WDT_WKEY).
@@ -152,9 +169,38 @@ impl Mwdt {
     }
 
     /// Advance by `apb_ticks` of APB_CLK.
+    ///
+    /// The stages only change what can be observed when one of them expires (or reaches a case the
+    /// policy reports), so the ticks are summed in `pending` and handed to the stages in one go
+    /// once `quiet` ticks have passed, or before a register write. `WatchdogStages::advance` gives
+    /// the same state for one call over a sum of ticks as for several calls over its parts, as long
+    /// as no stage expires before the last part. When nothing can ever expire (`quiet` is `None`:
+    /// every stage OFF) every call still advances the stages, as each call moves their index.
     pub fn tick(&mut self, apb_ticks: u64) {
         if !self.counting() { return; }
         if self.prescale == 0 { self.stop_unverified("enabled with a zero clock prescaler"); return; }
+        self.pending += apb_ticks;
+        self.pending_calls = true;
+        if let Some(quiet) = self.quiet { if self.pending < quiet { return; } }
+        self.advance_stages();
+    }
+
+    /// Hand the ticks counted by `tick` to the stages, if `tick` was called since they last advanced.
+    fn catch_up(&mut self) {
+        if self.pending_calls { self.advance_stages(); }
+    }
+
+    /// `quiet` for the stages' current state and the current configuration.
+    fn refresh_quiet(&mut self) {
+        self.quiet = if self.prescale == 0 { None } else {
+            self.stages.ticks_to_expiry(u64::from(self.prescale), self.timeouts(), self.actions(), POLICY)
+        };
+    }
+
+    /// Advance the stages by the pending ticks and act on what expires.
+    fn advance_stages(&mut self) {
+        let apb_ticks = std::mem::take(&mut self.pending);
+        self.pending_calls = false;
         let reset_cpu_length = self.cpu_reset_length();
         let (timeouts, actions) = (self.timeouts(), self.actions());
         let reset_cause = if self.group == 0 { 7 } else { 8 };
@@ -172,12 +218,14 @@ impl Mwdt {
         self.cpu_reset_request |= cpu_reset;
         if unmeasured_length { self.stop_unverified(&format!("RESET_CPU with CPU_RESET_LENGTH {reset_cpu_length}")); }
         if let Some(StageStop::Unverified(what)) = stop { self.stop_unverified(&what); }
+        self.refresh_quiet();
     }
 
-    /// APB ticks until the watchdog next has something to report, if it is counting.
+    /// APB ticks until the watchdog next has something to report, if it is counting. With the
+    /// ticks still pending, this is what `WatchdogStages::ticks_to_expiry` would give after them.
     pub fn next_deadline(&self) -> Option<u64> {
         if !self.counting() || self.prescale == 0 { return None; }
-        self.stages.ticks_to_expiry(u64::from(self.prescale), self.timeouts(), self.actions(), POLICY)
+        self.quiet.map(|quiet| quiet - self.pending)
     }
 }
 
@@ -399,5 +447,45 @@ mod tests {
         assert!(!w.int_pending);
         w.tick(400_000 % 7);
         assert!(w.int_pending);
+    }
+
+    /// Every observable output of a watchdog that counts lazily (`tick`) matches one that hands
+    /// every tick to its stages at once, as `tick` did before it summed them: interrupts, resets,
+    /// core resets, unverified reports and the deadline, after every call, over random tick sizes
+    /// and configurations (OFF stages, RESET_CPU settling, wrap, feeds and writes in between).
+    #[test]
+    fn counting_lazily_reports_exactly_what_counting_every_tick_reports() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+        for case in 0..200 {
+            let mut lazy = Mwdt::new(case % 2);
+            let mut eager = Mwdt::new(case % 2);
+            let prescale = 1 + next(4) as u32;
+            let holds = [1 + next(40) as u32, 1 + next(40) as u32, next(3) as u32 * 7, 1 + next(40) as u32];
+            let actions = [next(4) as u32, next(4) as u32, next(3) as u32, next(4) as u32];
+            let targets = if next(2) == 0 { PROCPU_RESET_EN } else { 0 };
+            let config = EN | targets | actions[0] << 29 | actions[1] << 27 | actions[2] << 25 | actions[3] << 23;
+            let mut setup = vec![(0x64, MWDT_KEY), (0x48, 0), (0x4c, prescale << 16)];
+            setup.extend((0..4).map(|i| (0x50 + 4 * i as u32, holds[i])));
+            setup.push((0x48, config));
+            for &(off, v) in &setup { lazy.write(off, v); eager.write(off, v); }
+            for step in 0..400 {
+                if step % 97 == 96 {
+                    let (off, v) = if next(2) == 0 { (0x60, 1) } else { (0x48, config ^ (next(4) as u32) << 29) };
+                    lazy.write(off, v); eager.write(off, v);
+                }
+                let ticks = next(30);
+                lazy.tick(ticks);
+                eager.tick(ticks);
+                eager.catch_up();
+                assert_eq!(lazy.next_deadline(), eager.next_deadline(), "case {case} step {step}: deadline");
+                assert_eq!(std::mem::take(&mut lazy.int_pending), std::mem::take(&mut eager.int_pending), "case {case} step {step}: interrupt");
+                assert_eq!(lazy.reset_request.take(), eager.reset_request.take(), "case {case} step {step}: reset");
+                assert_eq!(std::mem::take(&mut lazy.cpu_reset_request), std::mem::take(&mut eager.cpu_reset_request), "case {case} step {step}: core reset");
+                assert_eq!(lazy.unverified.take(), eager.unverified.take(), "case {case} step {step}: unverified");
+            }
+            lazy.catch_up();
+            assert_eq!(lazy.stages, eager.stages, "case {case}: stage state");
+        }
     }
 }
