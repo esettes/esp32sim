@@ -138,12 +138,19 @@ tools/        PIE table generator (TRM-derived), bench.py (interleaved A/B bench
   the same exit rules and the interpreter's instruction-count timing.
   x86-64 Linux has a third (`jit/x64.rs`, encoder `emu-core/src/jit_x64.rs` checked against a
   fixture GNU as assembled), off unless `Core::set_jit(true)`. A block is compiled at its 16th
-  dispatch, and compiled blocks *chain*: at its end a block looks its successor up in the entry
-  table, with the page-version check, and jumps there within the same budget and CCOMPARE
-  deadline. After an instruction the interpreter ran that may have touched a device, an
-  interrupt or a timer, control returns to the dispatcher instead, so interrupts are delivered
-  at the same instruction. `xtensa-lx7/tests/jit_differential.rs` compares it with the
-  interpreter on random programs (`JIT_PROGRAMS`, `JIT_SEED`).
+  dispatch, and compiled blocks *chain* within the same budget and CCOMPARE deadline: a branch
+  to a constant address is patched, the first time it is taken, to jump to its target's code;
+  returns and computed jumps look the target up in the entry table every time. The head of a
+  block takes all its instructions off the budget and compares the versions of its pages, so a
+  block runs whole. Where a budget ends inside a block, the interpreter runs the part that fits,
+  until that has happened four times; then the block gets a second, *counted* translation that
+  checks the budget before each instruction. After an instruction the interpreter ran that may
+  have touched a device, an interrupt or a timer, the next block's head returns to the
+  dispatcher, so interrupts are delivered at the same instruction. LEND is compared only behind
+  instructions where a loop is known to end (`Loops`); a loop that ends anywhere else flushes the
+  cache. Rare paths live apart from the blocks, in the second half of the code cache. The helper
+  honours deferred device accesses. `xtensa-lx7/tests/jit_differential.rs` compares all this with
+  the interpreter on random programs (`JIT_PROGRAMS`, `JIT_SEED`).
 - **Traps**: `Exception(cause)`, `Interrupt(n)`, `Unimplemented(pc, raw)`, `Simcall`. The
   machine counts them; `--stop-after-exceptions` and unimplemented instructions stop the run.
 
@@ -230,7 +237,8 @@ inside two quanta doubles a skip counter, so firmware that polls registers every
 is left alone. Results are bit-identical with `vq_max = 1`: the TinyDraw and pocket-tank batteries
 keep their pinned instruction totals and console hashes, and the Atech, SID and panel goldens keep
 their WAV hashes (`ESP32SIM_VQ_NATIVE=1 ESP32SIM_VQ=1000 --no-jit`; the AArch64 JIT's helpers have
-no deferral guard, which is why the native default is off). `SocBus::vq_violations` counts any
+no deferral guard, and on x86-64, whose helper has one, it was not faster with `--jit`, which is
+why the native default is off). `SocBus::vq_violations` counts any
 register access that escaped deferral; it must stay zero for the claim to hold. The S3 bus also
 lengthens its device-tick backstop from 256 to 32,768 cycles while no cadence-driven device is
 active (I2S, LCD_CAM, GDMA, WiFi, AES/SHA DMA, SPI2, RMT, GPIO changes, the RTC watchdog, USB SOF

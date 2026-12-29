@@ -41,6 +41,9 @@ struct TestBus {
     log: Vec<(u32, u32, u32, bool)>,
     device: u32,
     irq_moved: bool,
+    /// The machine asks to stop in front of device accesses (`Bus::defer_armed`), and did stop.
+    defer: bool,
+    deferred: bool,
     interpreted: u32,
 }
 
@@ -49,9 +52,9 @@ impl TestBus {
     /// so a core may keep its decoded blocks from one bus to the next.
     fn new(rng: &mut Rng, generation: u32) -> TestBus {
         let mem = std::array::from_fn(|_| (0..LEN).map(|_| rng.next() as u8).collect());
-        let mut bus = TestBus { mem, versions: vec![generation << 12; 3 * PAGES + 1], tlb: Box::new([TlbEntry::EMPTY; TLB_ENTRIES]), pc: 0, log: Vec::new(), device: 0, irq_moved: false, interpreted: 0 };
+        let mut bus = TestBus { mem, versions: vec![generation << 12; 3 * PAGES + 1], tlb: Box::new([TlbEntry::EMPTY; TLB_ENTRIES]), pc: 0, log: Vec::new(), device: 0, irq_moved: false, defer: false, deferred: false, interpreted: 0 };
         for (k, (lo, writable)) in REGIONS.into_iter().enumerate() {
-            bus.tlb[tlb_index(lo)] = TlbEntry { lo, hi: lo + LEN, base: bus.mem[k].as_mut_ptr(), vbase: (k * PAGES) as u32, writable: writable as u16, code: 1, off: 0, src: k as u32 }.with_span();
+            bus.tlb[tlb_index(lo)] = TlbEntry { lo, hi: lo + LEN, base: bus.mem[k].as_mut_ptr(), vbase: (k * PAGES) as u32, writable: writable as u16, code: (lo == CODE) as u16, off: 0, src: k as u32 }.with_span();
         }
         bus
     }
@@ -83,6 +86,8 @@ impl TestBus {
         for i in 0..size { if !Self::region(addr.wrapping_add(i)).is_some_and(|(k, _)| REGIONS[k].1) { return Err(Fault::Prohibited); } }
         let (k, o) = Self::region(addr).unwrap();
         for i in 0..size { self.mem[k][o + i as usize] = (v >> (8 * i)) as u8; }
+        // Nothing was decoded from this mapping, so no version has to move.
+        if self.tlb[tlb_index(addr)].code == 0 { return Ok(()); }
         // The rule of the S3 bus: the page, the one the write ends in, and the page before when
         // the write touches the first bytes of its page.
         let (first, last) = (k * PAGES + (o >> VPAGE_SHIFT), k * PAGES + ((o + size as usize - 1) >> VPAGE_SHIFT));
@@ -93,7 +98,8 @@ impl TestBus {
 }
 
 impl Bus for TestBus {
-    fn note_code_page(&mut self, _: u32) {}   // every write moves the versions
+    /// From now on writes to the mapping of page `vidx` move its versions.
+    fn note_code_page(&mut self, vidx: u32) { if let Some(&(lo, _)) = REGIONS.get(vidx as usize / PAGES) { self.tlb[tlb_index(lo)].code = 1; } }
     fn read8(&mut self, a: u32) -> Result<u8, Fault> { self.read(a, 1).map(|v| v as u8) }
     fn read16(&mut self, a: u32) -> Result<u16, Fault> { self.read(a, 2).map(|v| v as u16) }
     fn read32(&mut self, a: u32) -> Result<u32, Fault> { self.read(a, 4) }
@@ -109,6 +115,9 @@ impl Bus for TestBus {
     fn unhandled_fault(&mut self, _: Fault, addr: u32, pc: u32) { self.log.push((pc, addr, u32::MAX, false)); }
     fn note_pc(&mut self, pc: u32) { self.pc = pc; self.interpreted += 1; }
     fn block_break(&self) -> bool { self.irq_moved }
+    fn defer_armed(&self) -> bool { self.defer }
+    fn defer_access(&mut self, addr: u32) -> bool { let stop = self.defer && addr.wrapping_sub(DEVICE - 128) < 0x400; self.deferred |= stop; stop }
+    fn deferred(&self) -> bool { self.deferred }
     fn fast_mem(&mut self) -> Option<FastMem> { Some(FastMem { tlb: self.tlb.as_ptr(), page_ver: self.versions.as_mut_ptr() }) }
 }
 
@@ -218,7 +227,7 @@ fn random_programs_match_the_interpreter() {
     let mut rng = Rng(std::env::var("JIT_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x5eed_1234_5678_9abc));
     let encodings = encodings(&mut rng);
     let mut native: HashSet<Op> = HashSet::new();
-    let mut traps = 0;
+    let (mut traps, mut deferrals) = (0, 0);
     // The same cores run every program: making one costs far more than running a program.
     let fresh = Cpu::new(0);
     let mut start = Cpu::new(0);
@@ -229,9 +238,11 @@ fn random_programs_match_the_interpreter() {
         let memory_seed = rng.next() as u64 + 1;
         let mut buses: [TestBus; 2] = std::array::from_fn(|_| { let mut bus = TestBus::new(&mut Rng(memory_seed), program); bus.mem[0][..code.len()].copy_from_slice(&code); bus });
         for core in &mut cores { copy_state(core, &start); }
+        let mut was_deferred = false;
         for dispatch in 0..10 {
             let budget = match rng.below(4) { 0 => 1, 1 => 1 + rng.below(4), _ => 64 };
             let standing = rng.below(16) == 0;   // the bus already wants the block to end
+            let defer = !was_deferred && rng.below(4) == 0;   // the machine runs a deferred access next
             let pc = cores[0].pc;
             // `block.rs` marks its empty slots with pc 1, so neither mode fetches from there.
             if pc == 1 { break; }
@@ -239,42 +250,53 @@ fn random_programs_match_the_interpreter() {
             let mut used = 0;
             let results: [(u32, Option<Trap>); 2] = std::array::from_fn(|k| {
                 let (cpu, bus) = (&mut cores[k], &mut buses[k]);
-                (bus.irq_moved, bus.interpreted) = (standing, 0);
-                if k == 0 { let r = run_block(cpu, bus, budget); used = r.0; return r; }
+                (bus.irq_moved, bus.interpreted, bus.defer, bus.deferred) = (standing, 0, defer, false);
+                if k == 0 {
+                    let r = run_block(cpu, bus, budget);
+                    // One more, for the interpreter to find the access that was refused.
+                    used = r.0 + bus.deferred as u32;
+                    return r;
+                }
                 // Generated code goes on from block to block; the interpreter returns after each.
                 let mut done = 0;
                 loop {
                     let (n, trap) = run_block(cpu, bus, used - done);
                     done += n;
-                    if done >= used || trap.is_some() || bus.irq_moved { return (done, trap); }
+                    if done >= used || trap.is_some() || bus.irq_moved || bus.deferred { return (done, trap); }
                 }
             });
             let ([jit, reference], [jit_bus, bus]) = (&cores, &buses);
-            let at = || format!("program {program} dispatch {dispatch} at {pc:#x} budget {budget}: {:?}", listing(&code));
+            let at = || {
+                let o = pc.wrapping_sub(CODE) as usize;
+                let here = bus.mem[0].get(o..(o + 40).min(LEN as usize)).map(|c| listing(c, pc));
+                format!("program {program} dispatch {dispatch} at {pc:#x} budget {budget}: {:?}, at the pc {here:?}", listing(&code, CODE))
+            };
             assert_eq!(results[0], results[1], "{}", at());
             let differ = differences(jit, reference);
             assert!(differ.is_empty(), "{differ:?}, {}", at());
             assert_eq!(jit_bus.log, bus.log, "{}", at());
-            assert_eq!(jit_bus.irq_moved, bus.irq_moved, "{}", at());
+            assert_eq!((jit_bus.irq_moved, jit_bus.deferred), (bus.irq_moved, bus.deferred), "{}", at());
             assert!(jit_bus.mem == bus.mem, "memory differs, {}", at());
             assert_eq!(jit_bus.versions, bus.versions, "{}", at());
             if results[0] == (1, None) && jit_bus.interpreted == 0 { native.extend(op); }
             traps += results[0].1.is_some() as u32;
+            was_deferred = bus.deferred;
+            deferrals += was_deferred as u32;
         }
     }
     assert_eq!(cores[1].blocks.jit_instructions, 0);
-    assert!(cores[0].blocks.jit_instructions > 0 && traps > 0);
+    assert!(cores[0].blocks.jit_instructions > 0 && traps > 0 && deferrals > 0);
     if programs >= 40_000 {
         let missing: Vec<Op> = translated().into_iter().filter(|op| !native.contains(op)).collect();
         assert!(missing.is_empty(), "never ran as generated code: {missing:?}");
     }
 }
 
-fn listing(code: &[u8]) -> Vec<String> {
+fn listing(code: &[u8], pc: u32) -> Vec<String> {
     let (mut o, mut out) = (0, Vec::new());
     while o < code.len() {
-        let i = decode(CODE + o as u32, std::array::from_fn(|k| code.get(o + k).copied().unwrap_or(0)));
-        out.push(format!("{:#x} {:?} r{} s{} t{} {:#x} {}", CODE + o as u32, i.op, i.r, i.s, i.t, i.imm, i.imm2));
+        let i = decode(pc + o as u32, std::array::from_fn(|k| code.get(o + k).copied().unwrap_or(0)));
+        out.push(format!("{:#x} {:?} r{} s{} t{} {:#x} {}", pc + o as u32, i.op, i.r, i.s, i.t, i.imm, i.imm2));
         o += i.len.max(1) as usize;
     }
     out

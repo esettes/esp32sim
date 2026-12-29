@@ -134,6 +134,9 @@ pub struct BlockCache {
     /// Dispatches of a block before x86-64 code is generated for it; at least 1.
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     pub compile_after: u8,
+    /// The hardware loops this core has run, which decide where x86-64 code looks for a loop end.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    loops: crate::jit::Loops,
     /// A machine observer requires one callback for each individual block execution.
     pub observed: bool,
     pub compiled: u64,
@@ -162,7 +165,7 @@ impl BlockCache {
                      alias_hits: 0,
                      #[cfg(all(target_arch = "wasm32", feature = "wasm-jit-profile"))]
                      profile_entry: 0,
-                     code, jit_enabled: crate::jit::ON_BY_DEFAULT, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] compile_after: crate::jit::COMPILE_AFTER, observed: false, compiled: 0, jit_instructions: 0 }
+                     code, jit_enabled: crate::jit::ON_BY_DEFAULT, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] compile_after: crate::jit::COMPILE_AFTER, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] loops: crate::jit::Loops::new(), observed: false, compiled: 0, jit_instructions: 0 }
     }
     pub fn flush(&mut self) {
         for e in self.entries.iter_mut() { *e = Entry::EMPTY; }
@@ -172,6 +175,8 @@ impl BlockCache {
         { self.memo.0 = 1; }
         for a in self.aliases.iter_mut() { a.0 = 1; } self.flushes += 1;
         if let Some(c) = &mut self.code { c.reset(); }
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        self.loops.clear();
     }
     /// Bytes of native code currently in use.
     pub fn code_bytes(&self) -> usize { self.code.as_ref().map(|c| c.used()).unwrap_or(0) }
@@ -382,9 +387,11 @@ fn decode_block_from<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32, mut bytes: [u
     let pv = bus.page_versions();
     let ver = [pv.get(vidx0 as usize).copied().unwrap_or(0), pv.get(vidx1 as usize).copied().unwrap_or(0)];
     let ei = BlockCache::index(pc0);
+    #[allow(unused_mut)]
     let mut code = crate::jit::NONE;
-    let fast = bus.fast_mem().is_some();
-    if cpu.blocks.jit_active() && !crate::jit::LAZY {
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    if cpu.blocks.jit_active() {
+        let fast = bus.fast_mem().is_some();
         let b = &mut cpu.blocks;
         let (s, e) = (start as usize, start as usize + n as usize);
         if let Some(c) = crate::jit::compile(b.code.as_mut().unwrap(), &mut b.arena[s..e], pc0, fast) { code = c; b.compiled += 1; }
@@ -445,6 +452,8 @@ fn run_block_inner<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Opt
         // lane-s1: only the dispatch right after the exit may use it
         cpu.blocks.memo.0 = 1;
     }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if cpu.blocks.jit_enabled && !cpu.blocks.loops.known(cpu.lend) && cpu.blocks.loops.note(cpu.lbeg, cpu.lend) { cpu.blocks.flush(); }
     let (ei, k, end) = match find_block(cpu, bus) { Ok(b) => b, Err(t) => return (1, Some(t)) };
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     if cpu.blocks.jit_enabled && cpu.blocks.entries[ei as usize].code == crate::jit::NONE { warm(cpu, bus, ei); }
@@ -466,15 +475,39 @@ fn warm<B: Bus>(cpu: &mut Cpu, bus: &mut B, ei: u32) {
     if e.heat >= b.compile_after { return; }   // refused, or no room: see `decode_block_from`
     e.heat += 1;
     if e.heat < b.compile_after { return; }
+    // Code that sets up a loop goes on to its body, which must already know where the loop ends.
+    // The dispatch after an interpreted one takes note of it.
+    let last = &b.arena[(e.start + e.n as u32 - 1) as usize].insn;
+    if matches!(last.op, Op::Loop | Op::Loopnez | Op::Loopgtz) && !b.loops.ends_known(last.imm as u32) { e.heat -= 1; return; }
     let versions = bus.page_versions().len();
     let fast = bus.fast_mem().is_some();
     let insns = &mut b.arena[e.start as usize..(e.start + e.n as u32) as usize];
-    let Some(code) = b.code.as_mut().and_then(|c| crate::jit::compile(c, insns, e.pc, fast)) else { return };
+    let source = crate::jit::Source { pages: e.vidx, versions: e.ver };
+    let Some(code) = b.code.as_mut().and_then(|c| crate::jit::compile(c, insns, e.pc, fast, &source, &mut b.loops)) else { return };
     e.code = code;
     // The chain must not skip what the dispatcher does in front of this block: bring the timers up
     // to date for its first instruction, or hand control to a stub or probe of the machine.
     e.chain = (!must_start_block(&insns[0].insn) || crate::jit::exact_in_chain(&insns[0].insn)) && bloom & pc_bit(e.pc) == 0 && e.vidx.iter().all(|&v| (v as usize) < versions);
     b.compiled += 1;
+}
+
+/// `limit` ends inside the compiled block at entry `ei`, which is about to run from its start.
+/// Whether it has a translation for that; it gets one when this has happened a few times.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn counted<B: Bus>(cpu: &mut Cpu, bus: &mut B, ei: u32) -> bool {
+    const DONE: u8 = u8::MAX;
+    let b = &mut cpu.blocks;
+    let e = &mut b.entries[ei as usize];
+    if e.heat == DONE { return true; }
+    e.heat = e.heat.saturating_add(1).min(DONE - 1);
+    // A core that compiles sooner than usual, in tests, does this sooner too.
+    if e.heat != b.compile_after.saturating_add(crate::jit::COUNTED_AFTER.min(b.compile_after)) { return false; }
+    let fast = bus.fast_mem().is_some();
+    let insns = &mut b.arena[e.start as usize..(e.start + e.n as u32) as usize];
+    let source = crate::jit::Source { pages: e.vidx, versions: e.ver };
+    let compiled = b.code.as_mut().and_then(|c| crate::jit::compile_counted(c, insns, e.pc, fast, &source, &mut b.loops, e.code));
+    if compiled.is_some() { e.heat = DONE; }
+    compiled.is_some()
 }
 
 /// A store may bump a code-page version without changing this block's instructions.
@@ -739,8 +772,20 @@ fn run_decoded_once<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32, ei: u32, mu
     #[cfg(target_arch = "wasm32")]
     if cpu.price_control && cpu.icache_fill != 0 { limit = limit.min(64); }
     let observed_timing = cpu.price_control && cfg!(not(target_arch = "wasm32"));
-    let native_deferred = cfg!(not(target_arch = "wasm32")) && bus.defer_armed();
-    if !observed_timing && !native_deferred && code != crate::jit::NONE && cpu.blocks.jit_enabled && crate::jit::ready(cpu.blocks.code.as_ref().unwrap(), code, cpu.lend) {
+    let native_deferred = cfg!(target_arch = "aarch64") && bus.defer_armed();
+    // Compiled x86-64 blocks run whole, or counted from their start; a budget that ends inside this
+    // one is the interpreter's otherwise, and so is a window overflow ahead.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    let (whole, from_head) = {
+        let compiled = code != crate::jit::NONE && cpu.blocks.jit_enabled && !observed_timing;
+        let limit = if bus.block_break() { 1 } else { limit };
+        let may_enter = compiled && crate::jit::may_enter(cpu, cpu.blocks.arena[k as usize].off);
+        let from_head = may_enter && end - k > limit && k == cpu.blocks.entries[ei as usize].start && bus.fast_mem().is_some() && !cpu.blocks.observed && counted(cpu, bus, ei);
+        (may_enter && (from_head || end - k <= limit), from_head)
+    };
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    let whole = true;
+    if whole && !observed_timing && !native_deferred && code != crate::jit::NONE && cpu.blocks.jit_enabled && crate::jit::ready(cpu.blocks.code.as_ref().unwrap(), code, cpu.lend) {
         let entry = cpu.blocks.arena[k as usize].off;
         let fm = bus.fast_mem();
         #[cfg(not(target_arch = "wasm32"))]
@@ -752,8 +797,14 @@ fn run_decoded_once<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32, ei: u32, mu
             // SAFETY: `code` and `entry` identify published code in this CPU's live cache.
             // Neither generated code nor its interpreter helpers reset or compile the cache.
             // The arena stays unmoved, and fallback helpers copy instructions before borrowing
-            // Cpu. Helpers are static for B; `fm` describes this exclusive bus borrow.
+            // Cpu. Helpers are static for B; `fm` describes this exclusive bus borrow. On x86-64
+            // `whole` holds: `end - k` instructions start from `entry`, and it may be entered.
+            #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
             unsafe { crate::jit::run(target, cpu, bus, helpers, limit, entry, fm) }
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            // SAFETY: as above. `within` is `Some` only when `whole` held, so `may_enter` held for `k`; `None`
+            // enters at the head and needs `fm`, which `from_head` checked.
+            unsafe { crate::jit::run(target, cpu, bus, helpers, if bus.block_break() { 1 } else { limit }, (!from_head).then_some((end - k, entry)), fm) }
         };
         #[cfg(target_arch = "wasm32")]
         let r = {
@@ -884,37 +935,39 @@ pub(crate) mod ownership_tests {
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))] { cpu.blocks.compile_after = 1; }
         let mut first = bus::<11>();
         let mut second = bus::<22>();
-        // A WASM slow load exits immediately; limit both backends to that instruction.
+        // A WASM slow load exits immediately; limit the backends to that instruction. x86-64 runs
+        // compiled blocks only whole: the load and the jump.
+        const N: u32 = if cfg!(all(target_arch = "x86_64", target_os = "linux")) { 2 } else { 1 };
         for _ in 0..40 {
             cpu.pc = first.0.base;
-            assert_eq!(run_block(&mut cpu, &mut first, 1), (1, None));
+            assert_eq!(run_block(&mut cpu, &mut first, N), (N, None));
             assert_eq!(cpu.get_ar(3), 11);
         }
         let compiled = cpu.blocks.jit_instructions;
         cpu.pc = second.0.base;
-        assert_eq!(run_block(&mut cpu, &mut second, 1), (1, None));
+        assert_eq!(run_block(&mut cpu, &mut second, N), (N, None));
         assert_eq!(cpu.get_ar(3), 22);
         if crate::jit::AVAILABLE {
             assert!(compiled > 0, "must exercise compiled helpers");
-            assert_eq!(cpu.blocks.jit_instructions, compiled + 1);
+            assert_eq!(cpu.blocks.jit_instructions, compiled + u64::from(N));
         }
         // Repeated switches reuse the compiled block but must select each bus's helpers.
         for _ in 0..4 {
             cpu.pc = first.0.base;
-            assert_eq!(run_block(&mut cpu, &mut first, 1), (1, None));
+            assert_eq!(run_block(&mut cpu, &mut first, N), (N, None));
             assert_eq!(cpu.get_ar(3), 11);
             cpu.pc = second.0.base;
-            assert_eq!(run_block(&mut cpu, &mut second, 1), (1, None));
+            assert_eq!(run_block(&mut cpu, &mut second, N), (N, None));
             assert_eq!(cpu.get_ar(3), 22);
         }
         if crate::jit::AVAILABLE {
-            assert_eq!(cpu.blocks.jit_instructions, compiled + 9);
+            assert_eq!(cpu.blocks.jit_instructions, compiled + 9 * u64::from(N));
             assert!(cpu.blocks.code.is_some(), "execution must restore cache ownership");
         }
         // Execution must restore cache ownership for subsequent invalidation and reuse.
         cpu.blocks.flush();
         cpu.pc = first.0.base;
-        assert_eq!(run_block(&mut cpu, &mut first, 1), (1, None));
+        assert_eq!(run_block(&mut cpu, &mut first, N), (N, None));
         assert_eq!(cpu.get_ar(3), 11);
     }
 }

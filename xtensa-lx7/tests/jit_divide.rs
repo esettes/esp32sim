@@ -58,7 +58,8 @@ fn run(op: Op, bytes: [u8; 3], jit: bool, dividend: u32, divisor: u32, looped: b
     cpu.set_ar(5, divisor);
     if looped { cpu.lbeg = CODE + 0x40; cpu.lend = CODE + 3; cpu.lcount = 2; }
     cpu.pc = CODE;
-    let result = run_block(&mut cpu, &mut bus, 1);
+    // Both instructions: a budget that ends inside a block may be the interpreter's.
+    let result = run_block(&mut cpu, &mut bus, 2);
     if jit { assert!(cpu.blocks.jit_instructions > 0, "{op:?}: must exercise compiled code"); } else { assert_eq!(cpu.blocks.jit_instructions, 0); }
     Run { result, cpu, bus }
 }
@@ -86,7 +87,7 @@ fn divides_compile_and_match_the_interpreter() {
         for (a, b) in OPERANDS {
             let (n, i) = (run(op, bytes, true, a, b, false), run(op, bytes, false, a, b, false));
             assert_eq!(state(&n), state(&i), "{op:?} a{r} {a:#x} {b:#x}");
-            assert_eq!(n.result, (1, None), "{op:?} {a:#x} {b:#x}");
+            assert_eq!(n.result, (2, None), "{op:?} {a:#x} {b:#x}");
             assert_eq!(n.bus.interpreted, 0, "{op:?} {a:#x} {b:#x}: must not call the interpreter");
             assert_eq!(n.cpu.get_ar(r), expected(op, a, b), "{op:?} a{r} {a:#x} {b:#x}");
             assert_eq!(n.cpu.pc, CODE + 3, "{op:?}");
@@ -120,7 +121,7 @@ fn mid_block_divides_match_the_interpreter_in_rotated_windows() {
                     cpu.ps = 0; cpu.windowbase = windowbase; cpu.blocks.jit_enabled = jit;
                     cpu.set_ar(3, 0x1234_5678); cpu.set_ar(4, 100); cpu.set_ar(5, divisor); cpu.set_ar(6, 42);
                     cpu.pc = CODE;
-                    let result = run_block(&mut cpu, &mut bus, 2);
+                    let result = run_block(&mut cpu, &mut bus, 3);
                     if jit { assert!(cpu.blocks.jit_instructions > 0); }
                     Run { result, cpu, bus }
                 };
