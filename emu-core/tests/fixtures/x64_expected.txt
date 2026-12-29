@@ -1,0 +1,132 @@
+# x86-64 encodings of the reference program in jit_x64.rs tests, as GNU as assembled them.
+89d8 mov eax, ebx
+4189f1 mov r9d, esi
+4889fb mov rbx, rdi
+4989f4 mov r12, rsi
+b900003740 mov ecx, 0x40370000
+41ba01000000 mov r10d, 1
+48ba90785634127f0000 movabs rdx, 0x7f1234567890
+8b03 mov eax, dword ptr [rbx]
+8b4500 mov eax, dword ptr [rbp+0]
+418b4500 mov eax, dword ptr [r13+0]
+8b0424 mov eax, dword ptr [rsp]
+418b0424 mov eax, dword ptr [r12]
+448b442408 mov r8d, dword ptr [rsp+8]
+448b4380 mov r8d, dword ptr [rbx-128]
+448b8380000000 mov r8d, dword ptr [rbx+128]
+8b8cab04010000 mov ecx, dword ptr [rbx+rbp*4+260]
+428b0c8b mov ecx, dword ptr [rbx+r9*4]
+418b4c0500 mov ecx, dword ptr [r13+rax*1+0]
+478b54dc04 mov r10d, dword ptr [r12+r11*8+4]
+488b442410 mov rax, qword ptr [rsp+16]
+410fb60410 movzx eax, byte ptr [r8+rdx*1]
+410fb70410 movzx eax, word ptr [r8+rdx*1]
+410fbf0410 movsx eax, word ptr [r8+rdx*1]
+4a63848304010000 movsxd rax, dword ptr [rbx+r8*4+260]
+89848b04010000 mov dword ptr [rbx+rcx*4+260], eax
+48891424 mov qword ptr [rsp], rdx
+6641890c10 mov word ptr [r8+rdx*1], cx
+66448908 mov word ptr [rax], r9w
+41880c10 mov byte ptr [r8+rdx*1], cl
+408830 mov byte ptr [rax], sil
+448808 mov byte ptr [rax], r9b
+c7430403003740 mov dword ptr [rbx+4], 0x40370003
+8d4d07 lea ecx, [rbp+7]
+8d04c1 lea eax, [rcx+rax*8]
+4c8d4a04 lea r9, [rdx+4]
+0fb6c1 movzx eax, cl
+400fb6c6 movzx eax, sil
+0fb7c1 movzx eax, cx
+440fbfc9 movsx r9d, cx
+0f4cc1 cmovl eax, ecx
+450f47ca cmova r9d, r10d
+0f92c0 setb al
+400f9cc6 setl sil
+01c8 add eax, ecx
+4d01c1 add r9, r8
+03848b04010000 add eax, dword ptr [rbx+rcx*4+260]
+4183c501 add r13d, 1
+83c180 add ecx, -128
+81c180000000 add ecx, 128
+81430803003740 add dword ptr [rbx+8], 0x40370003
+4183048f01 add dword ptr [r15+rcx*4], 1
+09c8 or eax, ecx
+4d09c1 or r9, r8
+0b848b04010000 or eax, dword ptr [rbx+rcx*4+260]
+4183cd01 or r13d, 1
+83c980 or ecx, -128
+81c980000000 or ecx, 128
+814b0803003740 or dword ptr [rbx+8], 0x40370003
+41830c8f01 or dword ptr [r15+rcx*4], 1
+21c8 and eax, ecx
+4d21c1 and r9, r8
+23848b04010000 and eax, dword ptr [rbx+rcx*4+260]
+4183e501 and r13d, 1
+83e180 and ecx, -128
+81e180000000 and ecx, 128
+81630803003740 and dword ptr [rbx+8], 0x40370003
+4183248f01 and dword ptr [r15+rcx*4], 1
+29c8 sub eax, ecx
+4d29c1 sub r9, r8
+2b848b04010000 sub eax, dword ptr [rbx+rcx*4+260]
+4183ed01 sub r13d, 1
+83e980 sub ecx, -128
+81e980000000 sub ecx, 128
+816b0803003740 sub dword ptr [rbx+8], 0x40370003
+41832c8f01 sub dword ptr [r15+rcx*4], 1
+31c8 xor eax, ecx
+4d31c1 xor r9, r8
+33848b04010000 xor eax, dword ptr [rbx+rcx*4+260]
+4183f501 xor r13d, 1
+83f180 xor ecx, -128
+81f180000000 xor ecx, 128
+81730803003740 xor dword ptr [rbx+8], 0x40370003
+4183348f01 xor dword ptr [r15+rcx*4], 1
+39c8 cmp eax, ecx
+4d39c1 cmp r9, r8
+3b848b04010000 cmp eax, dword ptr [rbx+rcx*4+260]
+4183fd01 cmp r13d, 1
+83f980 cmp ecx, -128
+81f980000000 cmp ecx, 128
+817b0803003740 cmp dword ptr [rbx+8], 0x40370003
+41833c8f01 cmp dword ptr [r15+rcx*4], 1
+6683781400 cmp word ptr [rax+20], 0
+85c8 test eax, ecx
+4585ed test r13d, r13d
+f7c107000000 test ecx, 7
+f7430c00000400 test dword ptr [rbx+12], 0x40000
+0fafc1 imul eax, ecx
+f7d1 not ecx
+f7d9 neg ecx
+f7e1 mul ecx
+f7e9 imul ecx
+f7f1 div ecx
+f7f9 idiv ecx
+99 cdq
+0fbdc8 bsr ecx, eax
+0fbae01f bt eax, 31
+0fa3c8 bt eax, ecx
+0fabd7 bts edi, edx
+440fb3cf btr edi, r9d
+c1e007 shl eax, 7
+49c1e120 shl r9, 32
+d3e0 shl eax, cl
+48d3e0 shl rax, cl
+c1e807 shr eax, 7
+49c1e920 shr r9, 32
+d3e8 shr eax, cl
+48d3e8 shr rax, cl
+c1f807 sar eax, 7
+49c1f920 sar r9, 32
+d3f8 sar eax, cl
+48d3f8 sar rax, cl
+e900000000 {disp32} jmp . + 5
+0f8200000000 {disp32} jb . + 6
+e9fbffffff {disp32} jmp .
+41ffe0 jmp r8
+ff5008 call qword ptr [rax+8]
+53 push rbx
+4157 push r15
+415c pop r12
+4883c4e8 add rsp, -24
+c3 ret
