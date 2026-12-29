@@ -33,6 +33,7 @@ fn step_block_and_mixed_prefixes_share_prices() {
         for mode in 0..5 {
             let (mut cpu, mut ram) = setup(&program);
             cpu.blocks.jit_enabled = mode != 0;
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))] { cpu.blocks.compile_after = 1; }
             if mode < 2 {
                 assert_eq!(cpu.run(&mut ram, n).0, n);
             } else {
@@ -105,12 +106,10 @@ fn fetch_requires_pricing_and_counts_instruction_end() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn default_native_execution_keeps_jit_enabled() {
+fn default_native_execution_keeps_the_backend_default() {
     let (mut cpu, mut ram) = setup(&[0x22, 0xa0, 1, 0x86, 0, 0]);
     cpu.price_control = false;
     assert_eq!(cpu.run(&mut ram, 2), (2, None));
-    if xtensa_lx7::jit::AVAILABLE {
-        assert_eq!(cpu.blocks.jit_instructions, 2);
-    }
+    assert_eq!(cpu.blocks.jit_instructions, if xtensa_lx7::jit::ON_BY_DEFAULT { 2 } else { 0 });
     assert_eq!(cpu.timing_extra, 0);
 }

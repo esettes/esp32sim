@@ -36,15 +36,16 @@ pub struct BlockInsn { pub insn: Insn, pub max_ar: u8, /// EX141: a static trans
  pub straddle: bool, /// Backend entry: native byte offset or WASM instruction index
  pub off: u32 }
 
-// `chain` and `bridge` are read only by the WASM run wrapper (`chain_target`, `bridge_target`).
+// `chain` is read by the WASM run wrapper (`chain_target`) and by x86-64 code, which finds it set
+// only once the entry has code; `bridge` only by the former (`bridge_target`).
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[derive(Clone, Copy)]
-struct Entry { pc: u32, start: u32, n: u16, /// EX168 s6: the first instruction needs no exact block-boundary state (fits the padding)
- chain: bool, /** EX171 bridge class of a block without code (0: never) */ #[cfg(target_arch = "wasm32")] bridge: u8, vidx: [u32; 2], ver: [u32; 2], code: u32 }
+pub(crate) struct Entry { pub(crate) pc: u32, start: u32, n: u16, /// EX168 s6: the first instruction needs no exact block-boundary state (fits the padding)
+ pub(crate) chain: bool, /** x86-64: dispatches so far, up to the one that compiles it */ #[cfg(all(target_arch = "x86_64", target_os = "linux"))] heat: u8, /** EX171 bridge class of a block without code (0: never) */ #[cfg(target_arch = "wasm32")] bridge: u8, pub(crate) vidx: [u32; 2], pub(crate) ver: [u32; 2], pub(crate) code: u32 }
 const _: () = assert!(std::mem::size_of::<Entry>() == 32);
-impl Entry { const EMPTY: Entry = Entry { pc: 1, start: 0, n: 0, chain: false, #[cfg(target_arch = "wasm32")] bridge: 0, vidx: [0; 2], ver: [0; 2], code: crate::jit::NONE }; }
+impl Entry { const EMPTY: Entry = Entry { pc: 1, start: 0, n: 0, chain: false, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] heat: 0, #[cfg(target_arch = "wasm32")] bridge: 0, vidx: [0; 2], ver: [0; 2], code: crate::jit::NONE }; }
 
-#[cfg(not(target_arch = "wasm32"))] const ENTRIES: usize = 1 << 17;
+#[cfg(not(target_arch = "wasm32"))] pub(crate) const ENTRIES: usize = 1 << 17;
 #[cfg(target_arch = "wasm32")] const ENTRIES: usize = 1 << 15;
 /// Instructions per block. At most 3 bytes each, so a block spans at most two version pages.
 pub const MAX_LEN: usize = 32;
@@ -130,6 +131,9 @@ pub struct BlockCache {
     #[cfg(target_arch = "wasm32")]
     code: Option<Box<crate::jit::CodeCache>>,
     pub jit_enabled: bool,
+    /// Dispatches of a block before x86-64 code is generated for it; at least 1.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub compile_after: u8,
     /// A machine observer requires one callback for each individual block execution.
     pub observed: bool,
     pub compiled: u64,
@@ -158,7 +162,7 @@ impl BlockCache {
                      alias_hits: 0,
                      #[cfg(all(target_arch = "wasm32", feature = "wasm-jit-profile"))]
                      profile_entry: 0,
-                     code, jit_enabled: crate::jit::AVAILABLE, observed: false, compiled: 0, jit_instructions: 0 }
+                     code, jit_enabled: crate::jit::ON_BY_DEFAULT, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] compile_after: crate::jit::COMPILE_AFTER, observed: false, compiled: 0, jit_instructions: 0 }
     }
     pub fn flush(&mut self) {
         for e in self.entries.iter_mut() { *e = Entry::EMPTY; }
@@ -221,6 +225,9 @@ impl BlockCache {
     }
     #[cfg(all(target_arch = "wasm32", feature = "wasm-jit-tests"))]
     pub(crate) fn test_code(&self) -> &crate::jit::CodeCache { self.code.as_ref().unwrap() }
+    /// The start of the code cache and the entry table, for generated code to chain through.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn native_tables(&self) -> (*const u8, *const Entry) { (self.code.as_ref().map_or(std::ptr::null(), |c| c.entry_point(0)), self.entries.as_ptr()) }
     pub fn jit_active(&self) -> bool { self.jit_enabled && self.code.is_some() }
     #[inline(always)]
     fn index(pc: u32) -> usize { ((pc >> 1) ^ (pc >> 16)) as usize & (ENTRIES - 1) }
@@ -232,7 +239,7 @@ impl BlockCache {
 
 impl Default for BlockCache { fn default() -> Self { Self::new() } }
 /// A clone of a CPU starts with an empty cache; compiled code is tied to the original's arena.
-impl Clone for BlockCache { fn clone(&self) -> Self { let mut b = Self::new(); b.jit_enabled = self.jit_enabled; b.observed = self.observed; b } }
+impl Clone for BlockCache { fn clone(&self) -> Self { let mut b = Self::new(); b.jit_enabled = self.jit_enabled; #[cfg(all(target_arch = "x86_64", target_os = "linux"))] { b.compile_after = self.compile_after; } b.observed = self.observed; b } }
 
 /// The instruction ends a block: control transfer, or a change to interrupt/timer/window state
 /// that the per-block checks depend on.
@@ -337,14 +344,14 @@ fn decode_block<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Option<(u32, u3
 /// is read ahead (`Bus::fetch_ahead`): an instruction that cannot be read ahead ends the block
 /// and is fetched for real when it is reached as a block start.
 fn decode_block_from<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32, mut bytes: [u8; 4]) -> (u32, u32, u16) {
-    #[cfg(all(
-        target_arch = "aarch64",
-        any(target_os = "macos", target_os = "linux")
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
     ))]
     let code_short = cpu.blocks.jit_active() && cpu.blocks.code.as_ref().unwrap().remaining() < crate::jit::MAX_BLOCK_CODE;
-    #[cfg(not(all(
-        target_arch = "aarch64",
-        any(target_os = "macos", target_os = "linux")
+    #[cfg(not(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
     )))]
     let code_short = false;
     if cpu.blocks.arena.len() + MAX_LEN > ARENA_MAX || code_short { cpu.blocks.flush(); }
@@ -377,7 +384,7 @@ fn decode_block_from<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32, mut bytes: [u
     let ei = BlockCache::index(pc0);
     let mut code = crate::jit::NONE;
     let fast = bus.fast_mem().is_some();
-    if cpu.blocks.jit_active() {
+    if cpu.blocks.jit_active() && !crate::jit::LAZY {
         let b = &mut cpu.blocks;
         let (s, e) = (start as usize, start as usize + n as usize);
         if let Some(c) = crate::jit::compile(b.code.as_mut().unwrap(), &mut b.arena[s..e], pc0, fast) { code = c; b.compiled += 1; }
@@ -386,7 +393,7 @@ fn decode_block_from<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32, mut bytes: [u
     // EX171: a block the emitter refused may still be interpretable inside a wrapper chain.
     #[cfg(target_arch = "wasm32")]
     let bridge = if code == crate::jit::NONE { bridge_block_class(&cpu.blocks.arena[start as usize..start as usize + n as usize]) } else { 0 };
-    cpu.blocks.entries[ei] = Entry { pc: pc0, start, n, chain, #[cfg(target_arch = "wasm32")] bridge, vidx: [vidx0, vidx1], ver, code };
+    cpu.blocks.entries[ei] = Entry { pc: pc0, start, n, chain: chain && !crate::jit::LAZY, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] heat: 0, #[cfg(target_arch = "wasm32")] bridge, vidx: [vidx0, vidx1], ver, code };
     cpu.blocks.builds += 1;
     (ei as u32, start, n)
 }
@@ -439,12 +446,35 @@ fn run_block_inner<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Opt
         cpu.blocks.memo.0 = 1;
     }
     let (ei, k, end) = match find_block(cpu, bus) { Ok(b) => b, Err(t) => return (1, Some(t)) };
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if cpu.blocks.jit_enabled && cpu.blocks.entries[ei as usize].code == crate::jit::NONE { warm(cpu, bus, ei); }
     #[cfg(all(target_arch = "wasm32", feature = "wasm-jit-profile"))]
     { cpu.blocks.profile_entry = ei as usize; }
     cpu.blocks.resume.2 = 1;
     cpu.blocks.alias_pc = 1;
 
     run_decoded(cpu, bus, budget, ei, k, end)
+}
+
+/// Count a dispatch of the block at entry `ei`, which has no code, and compile it once it has
+/// proved worth it. Most blocks run a few times only: their code would cost more than it saves.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn warm<B: Bus>(cpu: &mut Cpu, bus: &mut B, ei: u32) {
+    let bloom = cpu.boundary_bloom;
+    let b = &mut cpu.blocks;
+    let e = &mut b.entries[ei as usize];
+    if e.heat >= b.compile_after { return; }   // refused, or no room: see `decode_block_from`
+    e.heat += 1;
+    if e.heat < b.compile_after { return; }
+    let versions = bus.page_versions().len();
+    let fast = bus.fast_mem().is_some();
+    let insns = &mut b.arena[e.start as usize..(e.start + e.n as u32) as usize];
+    let Some(code) = b.code.as_mut().and_then(|c| crate::jit::compile(c, insns, e.pc, fast)) else { return };
+    e.code = code;
+    // The chain must not skip what the dispatcher does in front of this block: bring the timers up
+    // to date for its first instruction, or hand control to a stub or probe of the machine.
+    e.chain = (!must_start_block(&insns[0].insn) || crate::jit::exact_in_chain(&insns[0].insn)) && bloom & pc_bit(e.pc) == 0 && e.vidx.iter().all(|&v| (v as usize) < versions);
+    b.compiled += 1;
 }
 
 /// A store may bump a code-page version without changing this block's instructions.
@@ -674,7 +704,14 @@ fn retire<B: Bus>(cpu: &mut Cpu, bus: &mut B, r: u32, ei: u32, k: u32, end: u32)
                 let index = cpu.blocks.entries[ei as usize].start + (r >> 19);
                 if index < end { cpu.blocks.resume = (ei, index, cpu.pc); }
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            // The cut may lie in a block the code chained into.
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+            {
+                let ei = BlockCache::index(cpu.jit_cut[0]);
+                let e = &cpu.blocks.entries[ei];
+                if e.pc == cpu.jit_cut[0] { cpu.blocks.resume = (ei as u32, e.start + cpu.jit_cut[1], cpu.pc); }
+            }
+            #[cfg(not(any(target_arch = "wasm32", all(target_arch = "x86_64", target_os = "linux"))))]
             if k + done < end { cpu.blocks.resume = (ei, k + done, cpu.pc); }
             (done, None)
         }
@@ -685,8 +722,11 @@ fn retire<B: Bus>(cpu: &mut Cpu, bus: &mut B, r: u32, ei: u32, k: u32, end: u32)
 /// One block (or WASM wrapper chain). WASM also returns the next block to continue with.
 #[inline(always)]
 fn run_decoded_once<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32, ei: u32, mut k: u32, end: u32) -> DecodedResult {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", all(target_arch = "x86_64", target_os = "linux"))))]
     let limit = timer_limit(cpu, (end - k).min(budget));
+    // x86-64 code chains from block to block within the same budget and CCOMPARE deadline.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    let limit = timer_limit(cpu, budget.min(0xffff));
     // WASM code bounds itself by its block: pass the round's remaining credit so a retained
     // loop or a region may continue past the block, under the same CCOMPARE deadline.
     #[cfg(target_arch = "wasm32")]
@@ -840,6 +880,8 @@ pub(crate) mod ownership_tests {
     pub(crate) fn compiled_helpers_follow_the_current_bus_type() {
         let mut cpu = Cpu::new(0);
         cpu.ps = 0;
+        cpu.blocks.jit_enabled = crate::jit::AVAILABLE;
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))] { cpu.blocks.compile_after = 1; }
         let mut first = bus::<11>();
         let mut second = bus::<22>();
         // A WASM slow load exits immediately; limit both backends to that instruction.

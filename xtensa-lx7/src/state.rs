@@ -160,6 +160,9 @@ pub struct Cpu {
     pub boundary_bloom: u64,
     /// trap raised inside native code, handed back to `block::run_block`
     pub jit_trap: Option<crate::exec::Trap>,
+    /// Where x86-64 code ran out of budget: the block's first pc and the index of the instruction.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) jit_cut: [u32; 2],
     /// A helper ran in this CPU's current WASM wrapper call, requiring redispatch.
     #[cfg(target_arch = "wasm32")]
     pub(crate) jit_helped: bool,
@@ -230,7 +233,7 @@ impl Cpu {
             icache: vec![crate::decode::CacheEntry::EMPTY; crate::decode::ICACHE_SIZE],
             #[cfg(target_arch = "wasm32")]
             jit_helped: false,
-            blocks: crate::block::BlockCache::new(), boundary_bloom: 0, jit_trap: None, timing_extra: 0, price_control: false, icache_fill: 0, icache_misses: 0, fetch_cache: SharedFetchCache::default(),
+            blocks: crate::block::BlockCache::new(), boundary_bloom: 0, jit_trap: None, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] jit_cut: [1, 0], timing_extra: 0, price_control: false, icache_fill: 0, icache_misses: 0, fetch_cache: SharedFetchCache::default(),
             #[cfg(target_arch = "wasm32")]
             fetch_ring: [[0; 2]; 64],
             #[cfg(target_arch = "wasm32")]

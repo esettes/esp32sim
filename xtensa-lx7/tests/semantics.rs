@@ -41,6 +41,7 @@ fn run(cpu: &mut Cpu, bus: &mut FlatRam, mode: Mode, n: u32, stop: bool) -> Vec<
         Mode::Step => for _ in 0..n { if let Err(t) = step(cpu, bus) { traps.push((cpu.insn_count, t)); if stop { break; } } },
         Mode::Blocks | Mode::Jit => {
             cpu.blocks.jit_enabled = mode == Mode::Jit;
+            #[cfg(all(target_arch = "x86_64", target_os = "linux"))] { cpu.blocks.compile_after = 1; }
             let mut left = n;
             while left > 0 { let (used, t) = run_block(cpu, bus, left); left -= used.min(left); if let Some(t) = t { traps.push((cpu.insn_count, t)); if stop { break; } } }
         }
@@ -176,6 +177,7 @@ fn rsr_ps_does_not_split_block_before_interrupt_enable() {
             cpu.interrupt = 1 << 6;
         }
         c.blocks.jit_enabled = jit;
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))] { c.blocks.compile_after = 1; }
         assert_eq!(run_block(&mut c, &mut bus, 20), (4, None));
         for _ in 0..4 { step(&mut oracle, &mut reference).unwrap(); }
         assert_eq!((c.pc, c.ar, c.ps, c.intenable, c.insn_count),

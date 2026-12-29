@@ -1,4 +1,4 @@
-//! Code generation for scheduled blocks (AArch64 and WASM). A compiled block is the same straight-line
+//! Code generation for scheduled blocks (AArch64, x86-64 and WASM). A compiled block is the same straight-line
 //! run `block.rs` interprets, with the same exit rules — cut by budget, timer bound handled by the
 //! caller, `lend` checked after every fall-through instruction, exceptions and interrupt-line
 //! changes leaving immediately — so the interpreter is the oracle and the two must produce
@@ -609,7 +609,11 @@ mod native {
     #[allow(dead_code)] fn _uses(_: Label, _: Trap) {}
 }
 
-#[cfg(not(any(target_arch = "wasm32", all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))))]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[path = "x64.rs"]
+mod native;
+
+#[cfg(not(any(target_arch = "wasm32", all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "x86_64", target_os = "linux"))))]
 mod native {
     use crate::block::BlockInsn;
     use crate::bus::Bus;
@@ -635,6 +639,13 @@ mod native {
 mod native;
 
 pub use native::*;
+
+/// Whether a new core runs compiled code. The x86-64 backend is opt-in (`Core::set_jit`): the
+/// interpreter stays the reference there until the backend has the mileage of the others.
+pub const ON_BY_DEFAULT: bool = AVAILABLE && !cfg!(target_arch = "x86_64");
+
+/// Whether blocks are compiled only once they have run a few times (`COMPILE_AFTER`).
+pub const LAZY: bool = cfg!(all(target_arch = "x86_64", target_os = "linux"));
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn ready(_: &CodeCache, _: u32, _: u32) -> bool { true }

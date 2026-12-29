@@ -1,5 +1,5 @@
 //! Native fast-memory bounds must fault through the bus before any host pointer access.
-#![cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+#![cfg(any(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "x86_64", target_os = "linux")))]
 
 use emu_core::bus::{tlb_index, FastMem, TlbEntry, TLB_ENTRIES};
 use xtensa_lx7::block::run_block;
@@ -61,6 +61,8 @@ fn compiled_access(opcode: u8, op: Op) -> (Cpu, MemoryBus) {
     .with_span();
     let mut cpu = Cpu::new(0);
     cpu.ps = 0;
+    cpu.blocks.jit_enabled = true;
+    #[cfg(target_arch = "x86_64")] { cpu.blocks.compile_after = 1; }
     cpu.set_ar(4, DATA + 32);
     cpu.set_ar(3, VALUE);
     cpu.pc = CODE;
