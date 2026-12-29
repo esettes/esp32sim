@@ -32,6 +32,8 @@ pub enum Unary { Not = 2, Neg = 3, Mul = 4, Imul = 5, Div = 6, Idiv = 7 }
 pub struct Mem { base: Reg, index: Option<(Reg, u8)>, disp: i32 }
 impl Mem {
     pub const fn at(base: Reg, disp: i32) -> Mem { Mem { base, index: None, disp } }
+    /// The operand `by` bytes behind this one.
+    pub const fn above(self, by: i32) -> Mem { Mem { disp: self.disp + by, ..self } }
     pub const fn indexed(base: Reg, index: Reg, shift: u8, disp: i32) -> Mem {
         assert!(index != RSP && shift < 4);
         Mem { base, index: Some((index, shift)), disp }
@@ -62,12 +64,18 @@ impl Asm {
     pub fn bind_before(&mut self, l: Label, back: u32) { debug_assert!(back > 1); self.labels[l.0 as usize] = back.wrapping_neg(); }
 
     /// Resolve every branch and return the code, or `None` if a branch names an unbound label.
-    pub fn finish(&mut self) -> Option<&[u8]> {
+    pub fn finish(&mut self) -> Option<&[u8]> { self.finish_split(u32::MAX, 0) }
+    /// The same for code whose bytes from offset `split` on will be placed `gap` bytes further
+    /// away from the rest than they are in this buffer.
+    pub fn finish_split(&mut self, split: u32, gap: u32) -> Option<&[u8]> {
+        // Offsets in front of the buffer (`bind_before`) are negative and stay with its start.
+        let place = |at: u32| if at as i32 >= 0 && at >= split { at.wrapping_add(gap) } else { at };
         for &(at, label) in &self.fixups {
             let target = self.labels[label as usize];
             if target == UNBOUND { return None; }
+            let distance = place(target).wrapping_sub(place(at).wrapping_add(4));
             let at = at as usize;
-            self.code[at..at + 4].copy_from_slice(&target.wrapping_sub(at as u32 + 4).to_le_bytes());
+            self.code[at..at + 4].copy_from_slice(&distance.to_le_bytes());
         }
         Some(&self.code)
     }
@@ -122,6 +130,8 @@ impl Asm {
     pub fn lea(&mut self, d: Reg, m: Mem) { self.op_rm(false, &[0x8d], d, m, false); }
     pub fn lea_q(&mut self, d: Reg, m: Mem) { self.op_rm(true, &[0x8d], d, m, false); }
     pub fn ext_u8(&mut self, d: Reg, s: Reg) { self.op_rr(false, &[0x0f, 0xb6], d, s, s >= RSP); }
+    /// ECX = bits 8 to 15 of EAX.
+    pub fn ext_ah_to_ecx(&mut self) { self.code.extend_from_slice(&[0x0f, 0xb6, 0xcc]); }
     pub fn ext_u16(&mut self, d: Reg, s: Reg) { self.op_rr(false, &[0x0f, 0xb7], d, s, false); }
     pub fn ext_s16(&mut self, d: Reg, s: Reg) { self.op_rr(false, &[0x0f, 0xbf], d, s, false); }
     pub fn cmov(&mut self, c: Cond, d: Reg, s: Reg) { self.op_rr(false, &[0x0f, 0x40 | c as u8], d, s, false); }
@@ -143,9 +153,12 @@ impl Asm {
         self.op_rm(false, &[opcode], op as u8, m, false);
         if short { self.byte(imm as u8); } else { self.imm32(imm); }
     }
+    pub fn cmp_m8_zero(&mut self, m: Mem) { self.op_rm(false, &[0x80], Alu::Cmp as u8, m, false); self.byte(0); }
     pub fn cmp_m16_zero(&mut self, m: Mem) { self.byte(0x66); self.op_rm(false, &[0x83], Alu::Cmp as u8, m, false); self.byte(0); }
     pub fn test(&mut self, a: Reg, b: Reg) { self.op_rr(false, &[0x85], b, a, false); }
     pub fn test_i(&mut self, a: Reg, imm: u32) { self.op_rr(false, &[0xf7], 0, a, false); self.imm32(imm); }
+    /// Test the low byte of `a`.
+    pub fn test_i8(&mut self, a: Reg, imm: u8) { self.op_rr(false, &[0xf6], 0, a, a >= RSP); self.byte(imm); }
     pub fn test_mi(&mut self, m: Mem, imm: u32) { self.op_rm(false, &[0xf7], 0, m, false); self.imm32(imm); }
     pub fn imul(&mut self, d: Reg, s: Reg) { self.op_rr(false, &[0x0f, 0xaf], d, s, false); }
     pub fn unary(&mut self, op: Unary, r: Reg) { self.op_rr(false, &[0xf7], op as u8, r, false); }
@@ -170,8 +183,10 @@ impl Asm {
     pub fn shift_clq(&mut self, op: Shift, r: Reg) { self.op_rr(true, &[0xd3], op as u8, r, false); }
 
     // ---------------------------------------------------------------- control
+    // The displacement of a `jmp` or `jcc` is its last four bytes, right in front of `here`.
     pub fn jmp(&mut self, l: Label) { self.byte(0xe9); self.rel32(l); }
     pub fn jcc(&mut self, c: Cond, l: Label) { self.byte(0x0f); self.byte(0x80 | c as u8); self.rel32(l); }
+    pub fn call(&mut self, l: Label) { self.byte(0xe8); self.rel32(l); }
     pub fn jmp_r(&mut self, r: Reg) { self.op_rr(false, &[0xff], 4, r, false); }
     pub fn call_m(&mut self, m: Mem) { self.op_rm(false, &[0xff], 2, m, false); }
     pub fn push(&mut self, r: Reg) { self.rex(false, 0, 0, r, false); self.byte(0x50 | r & 7); }
@@ -228,6 +243,7 @@ mod tests {
         t!("lea r9, [rdx+4]", a.lea_q(R9, Mem::at(RDX, 4)));
         t!("movzx eax, cl", a.ext_u8(RAX, RCX));
         t!("movzx eax, sil", a.ext_u8(RAX, RSI));
+        t!("movzx ecx, ah", a.ext_ah_to_ecx());
         t!("movzx eax, cx", a.ext_u16(RAX, RCX));
         t!("movsx r9d, cx", a.ext_s16(R9, RCX));
         t!("cmovl eax, ecx", a.cmov(Cond::L, RAX, RCX));
@@ -244,10 +260,14 @@ mod tests {
             t!(format!("{name} dword ptr [rbx+8], 0x40370003"), a.alu_mi(op, Mem::at(RBX, 8), 0x4037_0003));
             t!(format!("{name} dword ptr [r15+rcx*4], 1"), a.alu_mi(op, Mem::indexed(R15, RCX, 2, 0), 1));
         }
+        t!("cmp byte ptr [rcx+10], 0", a.cmp_m8_zero(Mem::at(RCX, 10)));
+        t!("cmp dword ptr [r15+0x12344], 0x40370003", a.alu_mi(Alu::Cmp, Mem::at(R15, 0x12344), 0x4037_0003));
         t!("cmp word ptr [rax+20], 0", a.cmp_m16_zero(Mem::at(RAX, 20)));
         t!("test eax, ecx", a.test(RAX, RCX));
         t!("test r13d, r13d", a.test(R13, R13));
         t!("test ecx, 7", a.test_i(RCX, 7));
+        t!("test r12b, 7", a.test_i8(R12, 7));
+        t!("test cl, 1", a.test_i8(RCX, 1));
         t!("test dword ptr [rbx+12], 0x40000", a.test_mi(Mem::at(RBX, 12), 0x4_0000));
         t!("imul eax, ecx", a.imul(RAX, RCX));
         for (op, name) in [(Unary::Not, "not"), (Unary::Neg, "neg"), (Unary::Mul, "mul"), (Unary::Imul, "imul"), (Unary::Div, "div"), (Unary::Idiv, "idiv")] {
@@ -268,6 +288,7 @@ mod tests {
         t!("{disp32} jmp . + 5", { let l = a.label(); a.jmp(l); a.bind(l); });
         t!("{disp32} jb . + 6", { let l = a.label(); a.jcc(Cond::B, l); a.bind(l); });
         t!("{disp32} jmp .", { let l = a.label(); a.bind(l); a.jmp(l); });
+        t!("{disp32} call . + 5", { let l = a.label(); a.call(l); a.bind(l); });
         t!("jmp r8", a.jmp_r(R8));
         t!("call qword ptr [rax+8]", a.call_m(Mem::at(RAX, 8)));
         t!("push rbx", a.push(RBX));
@@ -296,6 +317,20 @@ mod tests {
         let l = a.label();
         a.jmp(l);
         assert!(a.finish().is_none());
+    }
+
+    /// Code split in two reaches across the gap, and code in front of the buffer from both parts.
+    #[test]
+    fn split_code_reaches_across_the_gap() {
+        let mut a = Asm::default();
+        let (near, far, before) = (a.label(), a.label(), a.label());
+        a.bind_before(before, 100);
+        a.bind(near); a.jmp(far); a.jmp(before);      // 0, 5
+        let split = a.here();
+        a.bind(far); a.jmp(near); a.jmp(before); a.jmp(far);   // 10, 15, 20 and 1000 further
+        let code = a.finish_split(split, 1000).unwrap();
+        let reaches: Vec<i32> = code.chunks(5).map(|c| i32::from_le_bytes(c[1..].try_into().unwrap())).collect();
+        assert_eq!(reaches, [1010 - 5, -100 - 10, -1015, -100 - 1020, 1010 - 1025]);
     }
 
     /// Assemble the reference text with GNU as, one listing line per instruction, and compare.

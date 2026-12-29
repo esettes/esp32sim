@@ -36,6 +36,7 @@ c7430403003740 mov dword ptr [rbx+4], 0x40370003
 4c8d4a04 lea r9, [rdx+4]
 0fb6c1 movzx eax, cl
 400fb6c6 movzx eax, sil
+0fb6cc movzx ecx, ah
 0fb7c1 movzx eax, cx
 440fbfc9 movsx r9d, cx
 0f4cc1 cmovl eax, ecx
@@ -90,10 +91,14 @@ c7430403003740 mov dword ptr [rbx+4], 0x40370003
 81f980000000 cmp ecx, 128
 817b0803003740 cmp dword ptr [rbx+8], 0x40370003
 41833c8f01 cmp dword ptr [r15+rcx*4], 1
+80790a00 cmp byte ptr [rcx+10], 0
+4181bf4423010003003740 cmp dword ptr [r15+0x12344], 0x40370003
 6683781400 cmp word ptr [rax+20], 0
 85c8 test eax, ecx
 4585ed test r13d, r13d
 f7c107000000 test ecx, 7
+41f6c407 test r12b, 7
+f6c101 test cl, 1
 f7430c00000400 test dword ptr [rbx+12], 0x40000
 0fafc1 imul eax, ecx
 f7d1 not ecx
@@ -123,6 +128,7 @@ d3f8 sar eax, cl
 e900000000 {disp32} jmp . + 5
 0f8200000000 {disp32} jb . + 6
 e9fbffffff {disp32} jmp .
+e800000000 {disp32} call . + 5
 41ffe0 jmp r8
 ff5008 call qword ptr [rax+8]
 53 push rbx
