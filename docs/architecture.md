@@ -55,7 +55,7 @@ esp-periph/   the peripheral IP Espressif chips share, one file each (UART, USB-
               interrupt sources, clock ticks and timer deadlines
 emu-core/     what every core shares: the Bus contract (with the TLB/page-version hooks a JIT
               needs), the Core trait a machine drives, Trap, ClockTree, and the AArch64 encoder
-              (jit_a64.rs)
+              (jit_a64.rs) and the x86-64 one (jit_x64.rs)
 xtensa-lx7/   the core
   decode.rs   instruction decoder (24/16-bit base ISA, FPU, MAC16, booleans) -> Insn
   pie.rs      PIE SIMD (ee.*) decode/format/execute; pie_table.rs is generated from the TRM
@@ -136,6 +136,14 @@ tools/        PIE table generator (TRM-derived), bench.py (interleaved A/B bench
   assembled; code lives in a `MAP_JIT` region. The browser build has a second backend
   (`jit/wasm*.rs`): hot blocks become WebAssembly functions in the module's function table, with
   the same exit rules and the interpreter's instruction-count timing.
+  x86-64 Linux has a third (`jit/x64.rs`, encoder `emu-core/src/jit_x64.rs` checked against a
+  fixture GNU as assembled), off unless `Core::set_jit(true)`. A block is compiled at its 16th
+  dispatch, and compiled blocks *chain*: at its end a block looks its successor up in the entry
+  table, with the page-version check, and jumps there within the same budget and CCOMPARE
+  deadline. After an instruction the interpreter ran that may have touched a device, an
+  interrupt or a timer, control returns to the dispatcher instead, so interrupts are delivered
+  at the same instruction. `xtensa-lx7/tests/jit_differential.rs` compares it with the
+  interpreter on random programs (`JIT_PROGRAMS`, `JIT_SEED`).
 - **Traps**: `Exception(cause)`, `Interrupt(n)`, `Unimplemented(pc, raw)`, `Simcall`. The
   machine counts them; `--stop-after-exceptions` and unimplemented instructions stop the run.
 
