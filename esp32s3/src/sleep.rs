@@ -23,7 +23,7 @@ use esp_periph::{Device, Ext1Regs, LightRegs, SleepKind, SleepRegs, TRIG_EXT0, T
 /// EXT_WAKEUP1_STATUS 0xe4, SLP_WAKEUP_CAUSE 0x130 [16:0]; EXT_WAKEUP1_LV is bit 31.
 pub(crate) static S3_SLEEP: SleepRegs = SleepRegs {
     state0: 0x18, dig_pwc: 0x90, pwc: 0x88, slp_timer: (0x04, 0x08), wakeup_ena: (0x3c, 15),
-    wakeup_cause: (0x130, 0x1_ffff), ext_wakeup_conf: 0x64,
+    wakeup_cause: (0x130, 0x1_ffff), ext_wakeup_conf: 0x64, wdt_pause_in_sleep: 1 << 9,
     ext1: Some(Ext1Regs { sel: EXT_WAKEUP1, pads: 0x3f_ffff, status_clr: 22, status: 0xe4, lv_bit: 31 }),
     light: Some(LightRegs { int_ena: 0x40, int_raw: 0x44, int_st: 0x48, int_clr: 0x4c, reject_conf: 0x68 }),
 };

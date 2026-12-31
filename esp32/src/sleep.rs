@@ -12,7 +12,7 @@ use esp_periph::{SleepKind, SleepRegs};
 /// EXT1-enabled sleep does not wake by pad, and a SLEEP_EN without DG_WRAP_PD_EN is only stored.
 pub(crate) static CLASSIC_SLEEP: SleepRegs = SleepRegs {
     state0: 0x18, dig_pwc: 0x84, pwc: 0x80, slp_timer: (0x04, 0x08), wakeup_ena: (0x34, 11),
-    wakeup_cause: (0x34, 0x7ff), ext_wakeup_conf: 0x60, ext1: None, light: None,
+    wakeup_cause: (0x34, 0x7ff), ext_wakeup_conf: 0x60, wdt_pause_in_sleep: 1 << 7, ext1: None, light: None,
 };
 
 impl SocBus {

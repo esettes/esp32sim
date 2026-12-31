@@ -55,6 +55,9 @@ pub struct SleepRegs {
     /// The wake cause: register and mask. Read-only to the guest; the wake writes it.
     pub wakeup_cause: (u32, u32),
     pub ext_wakeup_conf: u32,
+    /// WDTCONFIG0.WDT_PAUSE_IN_SLP, "pause WDT in sleep" (rtc_cntl_reg.h). ESP-IDF's
+    /// `wdt_hal_init` sets it for the watchdog that guards a light sleep.
+    pub wdt_pause_in_sleep: u32,
     pub ext1: Option<Ext1Regs>,
     /// `None`: a SLEEP_EN without DG_WRAP_PD_EN is stored and nothing else happens (light sleep
     /// not modelled on that chip).
@@ -103,6 +106,12 @@ impl RtcCntl {
     }
 
     pub fn asleep(&self) -> Option<SleepKind> { self.sleep.as_ref().and_then(|s| s.asleep) }
+
+    /// Whether the RTC watchdog stands still now: the chip sleeps and WDTCONFIG0 (`conf0`) asks
+    /// for the pause.
+    pub(crate) fn watchdog_paused(&self, conf0: u32) -> bool {
+        self.sleep.as_ref().is_some_and(|s| s.asleep.is_some() && conf0 & s.regs.wdt_pause_in_sleep != 0)
+    }
 
     /// The sleep the guest started since the last call, for the chip to power its domains down.
     pub fn take_sleep_entry(&mut self) -> Option<SleepKind> { self.sleep.as_mut().and_then(|s| s.entered.take()) }
@@ -239,7 +248,7 @@ mod tests {
     /// The ESP32-S3 layout (rtc_cntl_reg.h v5.5.4), as the S3 chip mounts it.
     const REGS: SleepRegs = SleepRegs {
         state0: 0x18, dig_pwc: 0x90, pwc: 0x88, slp_timer: (0x04, 0x08), wakeup_ena: (0x3c, 15),
-        wakeup_cause: (0x130, 0x1ffff), ext_wakeup_conf: 0x64,
+        wakeup_cause: (0x130, 0x1ffff), ext_wakeup_conf: 0x64, wdt_pause_in_sleep: 1 << 9,
         ext1: Some(Ext1Regs { sel: 0xe0, pads: 0x3f_ffff, status_clr: 22, status: 0xe4, lv_bit: 31 }),
         light: Some(LightRegs { int_ena: 0x40, int_raw: 0x44, int_st: 0x48, int_clr: 0x4c, reject_conf: 0x68 }),
     };
@@ -295,6 +304,30 @@ mod tests {
         assert_eq!(r.read(0x44), 1 << 10, "INT_CLR clears the bits written");
         r.write(0x40, 1 << 10);
         assert_eq!(r.read(0x48), 1 << 10, "INT_ST is RAW & ENA");
+    }
+
+    #[test]
+    fn the_rtc_watchdog_stands_still_in_a_sleep_only_when_told_to_pause() {
+        const WDTCONFIG0: u32 = 0x98;
+        const ENABLED_RESET_RTC: u32 = 1 << 31 | 4 << 28;
+        for (pause, resets) in [(1 << 9, false), (0, true)] {
+            let mut r = rtc();
+            r.write(WDTCONFIG0 + 0x18, crate::wdt_stages::WDT_KEY);
+            r.write(WDTCONFIG0 + 4, 100);
+            r.write(WDTCONFIG0, ENABLED_RESET_RTC | pause);
+            r.wdt_tick(60);
+            r.write(0x04, 10_000);
+            sleep(&mut r, false, TRIG_TIMER);
+            r.wdt_tick(500);
+            assert_eq!(r.sw_reset, resets, "pause {pause:#x}");
+            if resets { continue; }
+            r.slow_ticks = 10_000;
+            assert!(r.poll_wake(None, 0));
+            r.wdt_tick(39);
+            assert!(!r.sw_reset, "the count goes on after the wake from where it stood");
+            r.wdt_tick(1);
+            assert!(r.sw_reset);
+        }
     }
 
     #[test]

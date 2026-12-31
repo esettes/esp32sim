@@ -35,7 +35,7 @@ impl RtcCntl {
     /// Advance the watchdog by RTC slow-clock ticks.
     pub fn wdt_tick(&mut self, ticks: u64) {
         let conf0 = self.ram.read(self.wdt_base);
-        if conf0 & (1 << 31) == 0 { return; }
+        if conf0 & (1 << 31) == 0 || self.watchdog_paused(conf0) { return; }
         let mut timeouts: [u64; 4] = std::array::from_fn(|stage| self.ram.read(self.wdt_base + 4 + 4 * stage as u32) as u64);
         timeouts[0] <<= self.rwdt_stage0_shift;
         let actions: [u32; 4] = std::array::from_fn(|stage| (conf0 >> (28 - 3 * stage as u32)) & 7);
