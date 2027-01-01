@@ -35,6 +35,8 @@ pub struct BleLc {
     layout: BleLcLayout,
     ram: RegRam,
     pub accessible: bool,
+    /// Without its clock the S3's block keeps its registers readable, loses writes and stands still.
+    pub clocked: bool,
     state: Option<Box<State>>,
 }
 
@@ -66,7 +68,7 @@ struct Host {
 }
 
 impl BleLc {
-    pub fn new(layout: BleLcLayout) -> BleLc { BleLc { layout, ram: RegRam::new(), accessible: false, state: None } }
+    pub fn new(layout: BleLcLayout) -> BleLc { BleLc { layout, ram: RegRam::new(), accessible: false, clocked: true, state: None } }
     pub fn enable(&mut self) {
         self.state = Some(Box::default());
         self.accessible = true;
@@ -138,6 +140,8 @@ impl BleLc {
         }
     }
     pub fn enabled(&self) -> bool { self.state.is_some() }
+    /// The guest has enabled the controller (`+000` bit 8).
+    pub fn running(&self) -> bool { self.accessible && self.ram.read(0) & 0x100 != 0 }
     /// An event is programmed or running: `service` has work.
     #[inline]
     pub fn busy(&self) -> bool { self.accessible && self.state.as_ref().is_some_and(|s| s.listening.is_some() || s.event.is_some() || !s.kicks.is_empty() || s.unmodelled.is_some()) }
@@ -755,7 +759,7 @@ impl Device for BleLc {
             self.ram.write(off, v);
             return WriteEffect::NONE;
         };
-        if !self.accessible { return WriteEffect::NONE }
+        if !self.accessible || !self.clocked { return WriteEffect::NONE }
         if self.layout.chip == BleChip::S3 && !listening::is_written_by_the_library(off) {
             s.unmodelled(|| format!("write of {v:#010x} to BLE link controller register {off:#05x}, which Espressif's library does not use"));
         }
@@ -822,7 +826,7 @@ impl Device for BleLc {
 
     fn clock(&self) -> Option<ClockDomain> {
         // An S3 without the block's clock and power has nothing to advance.
-        self.state.as_ref().filter(|_| self.accessible || self.layout.chip == BleChip::C3).map(|_| ClockDomain::Cpu)
+        self.state.as_ref().filter(|_| self.accessible && self.clocked || self.layout.chip == BleChip::C3).map(|_| ClockDomain::Cpu)
     }
     fn has_deadline(&self) -> bool { self.enabled() }
     fn next_deadline(&self) -> Option<u64> {

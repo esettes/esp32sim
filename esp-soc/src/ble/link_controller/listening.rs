@@ -1,6 +1,6 @@
 //! Scan windows of the ESP32-S3's link controller with nobody on the air, as measured on an S3
-//! rev v0.2 with a passive scan (docs/evidence/ble-s3-listening/README.md). The measurement polled
-//! every 2 us, so the times below are good to about 2 us.
+//! rev v0.2 with passive and active scans (docs/evidence/ble-s3-listening/README.md). The measurement
+//! polled every 2 us, so the times below are good to about 2 us.
 use super::{half, put_half, BleLc, PERIOD};
 
 /// Registers with a reset value other than zero, read with the block clocked and out of reset.
@@ -16,7 +16,7 @@ pub(super) const RESET: &[(u32, u32)] = &[
 pub(super) const SURVEYED: u32 = 0x600;
 
 /// What the guest reads from a register it wrote: some bits are requests that read 0 once taken,
-/// and two registers read 0 altogether.
+/// and two registers read 0 altogether. Bit 24 of `+000` was clear at the first poll, 98 cycles on.
 pub(super) fn readback(off: u32, stored: u32) -> u32 {
     match off {
         0x000 => stored & !(1 << 24),
@@ -136,8 +136,8 @@ impl BleLc {
         let Some(control) = self.mapped(u32::from(half(sram, entry + 8)) * 2, CONTROL_BYTES, sram) else {
             return fail(self, sram, "BLE control structure outside the mapped exchange memory".into());
         };
-        // 8 is a passive scan, which was measured. 9 is an active one: it transmits only in answer
-        // to an advertiser, so with nobody on the air it listens the same way (inferred).
+        // 8 is a passive scan. 9 is an active one: it transmits only in answer to an advertiser, and
+        // without one its windows were measured to run as the passive ones do.
         let format = half(sram, control + FORMAT) & 31;
         if !matches!(format, 8 | 9) {
             return fail(self, sram, format!("BLE event of format {format}: only scanning (8 and 9) is modelled"));

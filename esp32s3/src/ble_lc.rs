@@ -16,9 +16,13 @@ pub(crate) const LAYOUT: BleLcLayout = BleLcLayout {
 pub(crate) const BLOCK: u32 = 0x31;
 // IDF v5.5.5 soc/esp32s3/register/soc/{syscon,rtc_cntl}_reg.h and hal/esp32s3 clk_gate_ll.h.
 const WIFI_CLK_EN: u32 = 0x6002_6014;
-const BT_CLOCKS: u32 = 1 << 11 | 1 << 16 | 1 << 17;
+/// Half of SYSTEM_BT_LC_EN. Measured: without this bit writes are lost and reads still work;
+/// SYSTEM_BT_BASEBAND_EN (11) and the other half (17) change neither.
+const LC_CLOCK: u32 = 1 << 16;
 const WIFI_RST_EN: u32 = 0x6002_6018;
-const BT_RESETS: u32 = 1 << 3 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 13;
+/// SYSTEM_RW_BTMAC_REG_RST. Measured: of the module's resets, the only one that hides and clears the registers.
+const REGISTER_RESET: u32 = 1 << 11;
+const OTHER_BT_RESETS: u32 = 1 << 3 | 1 << 9 | 1 << 10 | 1 << 12 | 1 << 13;
 const DIG_PWC: u32 = 0x90;
 const WIFI_BT_FORCE_PD: u32 = 1 << 17 | 1 << 11;
 const DIG_ISO: u32 = 0x94;
@@ -32,15 +36,22 @@ impl Peripherals {
         self.update_ble_gates();
     }
 
-    /// The block reads 0 in reset, or while its domain is powered down and isolated (measured);
-    /// its clock bits are taken from the C3, where they were.
+    /// The block reads 0 in reset, or while its domain is powered down and isolated, and loses writes
+    /// without its clock (docs/evidence/ble-s3-listening/README.md). What a lost clock or one of the
+    /// other resets does to a controller that is running was not measured.
     fn update_ble_gates(&mut self) {
         let syscon = |offset: u32| self.misc.generic.get(&0x26).map_or(0, |block| block.read(offset));
-        let in_reset = syscon(WIFI_RST_EN & 0xfff) & BT_RESETS != 0;
+        let resets = syscon(WIFI_RST_EN & 0xfff);
+        let in_reset = resets & REGISTER_RESET != 0;
+        let clocked = syscon(WIFI_CLK_EN & 0xfff) & LC_CLOCK != 0;
         let powered = self.rtc.ram.read(DIG_PWC) & WIFI_BT_FORCE_PD == 0 && self.rtc.ram.read(DIG_ISO) & WIFI_BT_FORCE_ISO == 0;
-        let accessible = syscon(WIFI_CLK_EN & 0xfff) & BT_CLOCKS == BT_CLOCKS && !in_reset && powered;
-        if in_reset || !powered { self.ble_lc.reset_controller(); }
-        self.ble_lc.accessible = accessible;
+        if in_reset || !powered {
+            self.ble_lc.reset_controller();
+        } else if self.ble_lc.running() && (!clocked || resets & OTHER_BT_RESETS != 0) {
+            self.misc.unmodelled("ble-lc", "BLE link controller without its clock, or with part of it in reset, while it runs".into(), "it stops with its clock and ignores the reset");
+        }
+        self.ble_lc.accessible = !in_reset && powered;
+        self.ble_lc.clocked = clocked;
         self.refresh_optional(BLOCK);
     }
 }
@@ -96,7 +107,7 @@ mod tests {
         let mut m = crate::machine([0; 6]);
         m.bus.periph.enable_ble_full(false);
         let identity = |m: &mut crate::bus::SocBus| m.read32(LC + 4).unwrap();
-        for (address, open, shut) in [(WIFI_CLK_EN, 0xffff_ffff, !(1 << 16)), (WIFI_RST_EN, 0, 1 << 9), (0x6000_8090, 0, 1 << 17), (0x6000_8094, 0, 1 << 28)] {
+        for (address, open, shut) in [(WIFI_RST_EN, 0, 1 << 11), (0x6000_8090, 0, 1 << 17), (0x6000_8094, 0, 1 << 28)] {
             for (address, value) in [(WIFI_CLK_EN, 0xffff_ffff), (WIFI_RST_EN, 0), (0x6000_8090, 0), (0x6000_8094, 0)] { m.bus.write32(address, value).unwrap(); }
             assert_eq!(identity(&mut m.bus), 0x0900_1b00);
             assert_eq!(m.bus.periph.misc.active_optional, [BLOCK]);
@@ -105,6 +116,46 @@ mod tests {
             assert!(m.bus.periph.misc.active_optional.is_empty());
             m.bus.write32(address, open).unwrap();
             assert_eq!(identity(&mut m.bus), 0x0900_1b00);
+        }
+    }
+
+    fn open(m: &mut crate::Machine) {
+        m.bus.periph.enable_ble_full(false);
+        for (address, value) in [(WIFI_CLK_EN, 0xffff_ffff), (WIFI_RST_EN, 0), (0x6000_8090, 0), (0x6000_8094, 0)] { m.bus.write32(address, value).unwrap(); }
+    }
+
+    /// Each bit alone, as the probe flipped them on the chip.
+    #[test]
+    fn one_clock_bit_gates_writes_and_one_reset_bit_the_registers() {
+        let mut m = crate::machine([0; 6]);
+        open(&mut m);
+        for (address, bits) in [(WIFI_CLK_EN, 0xff87_d850u32), (WIFI_RST_EN, 0x3e08)] {
+            let normal = m.bus.read32(address).unwrap();
+            for bit in (0..32).filter(|bit| bits >> bit & 1 != 0) {
+                m.bus.write32(LC + 0x120, 0x1111).unwrap();
+                m.bus.write32(address, normal ^ 1 << bit).unwrap();
+                let hidden = m.bus.read32(LC + 4).unwrap() == 0;
+                m.bus.write32(address, normal).unwrap();
+                let cleared = m.bus.read32(LC + 0x120).unwrap() != 0x1111;
+                m.bus.write32(address, normal ^ 1 << bit).unwrap();
+                m.bus.write32(LC + 0x120, 0x2222).unwrap();
+                m.bus.write32(address, normal).unwrap();
+                let lost = m.bus.read32(LC + 0x120).unwrap() != 0x2222;
+                let reset = address == WIFI_RST_EN && bit == 11;
+                assert_eq!((hidden, cleared, lost), (reset, reset, reset || address == WIFI_CLK_EN && bit == 16), "{address:#x} bit {bit}");
+            }
+        }
+    }
+
+    #[test]
+    fn gating_a_running_controller_is_reported() {
+        for (address, value) in [(WIFI_CLK_EN, !LC_CLOCK), (WIFI_RST_EN, 1 << 9)] {
+            let mut m = crate::machine([0; 6]);
+            open(&mut m);
+            m.bus.write32(LC, 0x0010_070f).unwrap();
+            m.bus.periph.misc.strict = true;
+            m.bus.write32(address, value).unwrap();
+            assert!(m.bus.periph.misc.strict_fault.take().is_some(), "{address:#x}");
         }
     }
 
