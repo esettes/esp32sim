@@ -1,7 +1,8 @@
 //! Where the C3 mounts the shared link controller (`esp_soc::ble::link_controller`).
-pub use esp_soc::ble::link_controller::{BleLc, BleLcLayout};
+pub use esp_soc::ble::link_controller::{BleChip, BleLc, BleLcLayout};
 
 pub(crate) const LAYOUT: BleLcLayout = BleLcLayout {
+    chip: BleChip::C3,
     half_us_cycles: crate::periph::CPU_HZ / 2_000_000,
     dram_low: crate::bus::DRAM_LOW,
     dram_in_sram: crate::bus::DRAM_IN_SRAM,

@@ -13,6 +13,7 @@ pub const PERIPH_BASE: u32 = 0x6000_0000;
 pub const PERIPH_END: u32 = 0x600D_0000;
 
 // interrupt sources (soc/interrupts.h, with the enum's explicit gaps)
+pub const SRC_RWBLE: usize = 8; // ETS_RWBLE_INTR_SOURCE, IDF v5.5.5 soc/esp32s3/include/soc/interrupts.h
 pub const SRC_GPIO: usize = 16;
 pub const SRC_UART0: usize = 27;
 pub const SRC_UART1: usize = 28;
@@ -392,6 +393,7 @@ pub struct Peripherals {
     pub intmatrix_dirty: bool,
     pub ledc: Ledc,
     pub mcpwm: [Mcpwm; 2],
+    pub ble_lc: crate::ble_lc::BleLc,
 }
 
 // Every peripheral, where it sits, and its interrupt source numbers. Entries for one block are
@@ -404,6 +406,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), 
     0x23 "SYSTIMER" (systimer) => [SRC_SYSTIMER_T0, SRC_SYSTIMER_T1, SRC_SYSTIMER_T2];
     0x1f "TIMG0" (timg[0]) => [SRC_TG0_T0, SRC_TG0_T1, SRC_TG0_WDT];
     0x20 "TIMG1" (timg[1]) => [SRC_TG1_T0, SRC_TG1_T1, SRC_TG1_WDT];
+    0x31 "BLE_LC" optional (ble_lc) => [SRC_RWBLE];
     0x19 "LEDC" optional (ledc) => [SRC_LEDC];
     0x1e "MCPWM0" optional (mcpwm[0]) => [SRC_PWM0];
     0x2c "MCPWM1" optional (mcpwm[1]) => [SRC_PWM1];
@@ -458,11 +461,13 @@ impl DeviceSet for Peripherals {
     fn misc(&self) -> &Misc { &self.misc }
     fn misc_mut(&mut self) -> &mut Misc { &mut self.misc }
     /// The three registers whose value depends on another device.
-    fn pre_access(&mut self, block: u32, _off: u32, write: bool) {
+    fn pre_access(&mut self, block: u32, off: u32, write: bool) {
         match block {
             0xc2 if !write => self.intmatrix.status = self.source_status(),   // INTERRUPT_*_STATUS reads the live sources
             0x35 => self.wifi.now_cycles = self.clock.cycles(),               // TSF timestamps
             0x08 => self.rtc.now_cycles = self.clock.cycles(),                // SENS ADC samples analog sources at this time
+            // Without the model a run must not take the register RAM behind it for the controller.
+            crate::ble_lc::BLOCK if self.misc.strict && !self.ble_lc.enabled() && !self.misc.strict_tolerated.contains(&block) => self.misc.unmodelled("ble-lc", format!("{} of BLE link controller register {off:#05x} ({:#010x}), which is not enabled, at pc={:#010x}", if write { "write" } else { "read" }, PERIPH_BASE + (block << 12) + off, self.misc.cur_pc), "a RAM stands in for it"),
             _ => {}
         }
     }
@@ -485,7 +490,7 @@ impl Peripherals {
     pub fn new(mac: [u8; 6]) -> Self {
         Peripherals {
             usb: UsbSerialJtag::new(CPU_HZ), uart: [Uart::new(UartLayout::S3), Uart::new(UartLayout::S3), Uart::new(UartLayout::S3)], systimer: Systimer::new(),
-            timg: [TimerGroup::with_mwdt(0), TimerGroup::with_mwdt(1)], intmatrix: IntMatrix::new(), gpio: Gpio::new(), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: Self::new_rtc(),
+            timg: [TimerGroup::with_mwdt(0), TimerGroup::with_mwdt(1)], intmatrix: IntMatrix::new(), gpio: Gpio::new(), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], ble_lc: crate::ble_lc::BleLc::new(crate::ble_lc::LAYOUT), rtc: Self::new_rtc(),
             efuse: Efuse::new(mac), system: SystemRegs::new(0x30), extmem: Extmem::new(), pms: crate::pms::Pms::new(), sram_usage: crate::sram_usage::SramUsage::new(), spi0: SpiMem::new(false), spi1: SpiMem::new(true),
             i2c: [crate::i2c::I2c::new(), crate::i2c::I2c::new()], lcd_cam: LcdCam::new(), spi2: GpSpi::new().diverting_dma_rx(), spi3: GpSpi::with_host(3).diverting_dma_rx(), pcnt: Pcnt::new(), wifi: WifiMac::new(CPU_HZ), fe: FeIq { word: 0 },
             aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ),

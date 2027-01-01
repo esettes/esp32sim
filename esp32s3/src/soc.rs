@@ -191,6 +191,7 @@ impl esp_soc::SocBus for SocBus {
         p.gpio.restore_external(&old.gpio);
         p.gpio.strap = old.gpio.strap;
         p.misc.keep_run_settings(&mut old.misc);
+        if old.ble_lc.enabled() { p.enable_ble_full(old.ble_lc.observing()); p.ble_lc.keep_host(&mut old.ble_lc); }
         p.spi0.jedec = old.spi0.jedec; p.spi1.jedec = old.spi1.jedec;   // the flash chip is not reset: its ID keeps the --flash-mb capacity
         // Nor is the octal flash (it stays in its OPI mode until the ROM
         // resets it) or the PSRAM (MR2 is read-only and keeps its density).

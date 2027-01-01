@@ -1,6 +1,11 @@
 //! Link controller shared by the ESP32-C3 and the ESP32-S3, derived from the C3's rev3 ROM and
 //! ESP-IDF v5.5.5 controller. Fields remain inferred unless explicitly marked checked on C3 rev v0.3.
 //! See docs/evidence/ble-c3-advertising/README.md for derivation and limits.
+//!
+//! On the S3 the model only listens, to an air with nobody in it: `listening` runs the scan windows
+//! as measured on an S3 rev v0.2 (docs/evidence/ble-s3-listening/README.md). What was not measured
+//! there, such as advertising, connections or a register the controller library never writes, is
+//! left in `take_unmodelled` for the SoC to report.
 use std::collections::VecDeque;
 use emu_core::ClockDomain;
 use esp_periph::{Device, RegRam, WriteEffect};
@@ -10,9 +15,15 @@ const REQUEST: u32 = 1 << 31;
 const TIMER: u32 = 1 << 11;
 const PERIOD: u64 = (1 << 28) * 625;
 
+mod listening;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BleChip { C3, S3 }
+
 /// What the chips mount differently.
 #[derive(Clone, Copy)]
 pub struct BleLcLayout {
+    pub chip: BleChip,
     /// CPU cycles in the controller's half microsecond.
     pub half_us_cycles: u64,
     /// Where SRAM appears on the data bus, and that address's offset in the chip's SRAM array.
@@ -43,6 +54,8 @@ struct State {
     host: Host,
     connection: Option<Connection>,
     packets: VecDeque<String>,
+    listening: Option<listening::Window>,
+    unmodelled: Option<String>,
 }
 
 #[derive(Default)]
@@ -57,6 +70,10 @@ impl BleLc {
     pub fn enable(&mut self) {
         self.state = Some(Box::default());
         self.accessible = true;
+        if self.layout.chip == BleChip::S3 {
+            for &(off, v) in listening::RESET { self.ram.write(off, v); }
+            return;
+        }
         // Inferred reset configuration; initialized readbacks checked on C3 rev v0.3.
         // +48 is preserved by guest RMW; +7c is never written by the probe guest.
         self.ram.write(0x048, 0x0003_fff7);
@@ -106,7 +123,8 @@ impl BleLc {
         self.ram = RegRam::new();
         self.enable();
         let s = self.state.as_mut().unwrap();
-        s.cycles = old.cycles;
+        // The S3's clock starts again: 3 ms after the reset it read 0x0a half-slots.
+        if self.layout.chip == BleChip::C3 { s.cycles = old.cycles; }
         s.pub_log = old.pub_log;
         s.host = old.host;
         s.packets = old.packets;
@@ -120,6 +138,11 @@ impl BleLc {
         }
     }
     pub fn enabled(&self) -> bool { self.state.is_some() }
+    /// An event is programmed or running: `service` has work.
+    #[inline]
+    pub fn busy(&self) -> bool { self.accessible && self.state.as_ref().is_some_and(|s| s.listening.is_some() || s.event.is_some() || !s.kicks.is_empty() || s.unmodelled.is_some()) }
+    /// A behaviour the guest asked for and the S3 model does not reproduce, once.
+    pub fn take_unmodelled(&mut self) -> Option<String> { self.state.as_mut()?.unmodelled.take() }
 }
 
 fn half(bytes: &[u8], offset: usize) -> u16 { u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) }
@@ -149,6 +172,9 @@ struct Advertising {
 }
 
 impl State {
+    fn unmodelled(&mut self, what: impl FnOnce() -> String) {
+        if self.unmodelled.is_none() { self.unmodelled = Some(what()); }
+    }
     fn raise(&mut self, source: u32) {
         self.raw |= source;
         // r_sch_prog_end_isr completes one ET per FIFO END, never coalesce ENDs.
@@ -226,6 +252,7 @@ impl BleLc {
     }
 
     pub fn service(&mut self, sram: &mut [u8]) {
+        if self.layout.chip == BleChip::S3 { return self.listen(sram); }
         let half_us = self.layout.half_us_cycles;
         let Some(s) = &mut self.state else { return };
         let now = s.cycles;
@@ -685,8 +712,12 @@ fn ad_fields(data: &[u8]) -> String {
 
 impl Device for BleLc {
     fn read(&mut self, off: u32) -> u32 {
-        let Some(s) = &self.state else { return self.ram.read(off) };
+        if self.state.is_none() { return self.ram.read(off); }
         if !self.accessible { return 0 }
+        if self.layout.chip == BleChip::S3 && off >= listening::SURVEYED {
+            if let Some(s) = &mut self.state { s.unmodelled(|| format!("read of BLE link controller register {off:#05x}, which the measurement did not cover")); }
+        }
+        let Some(s) = &self.state else { return 0 };
         match off {
             // Inferred identity required by app r_lld_core_init.
             // Identity and feature word checked on C3 rev v0.3; subfields inferred.
@@ -694,6 +725,8 @@ impl Device for BleLc {
             0x008 => 0x0f22_d0b0,
             // Inferred unmasked status; snapshot bits checked on C3 rev v0.3.
             0x014 => s.raw,
+            // The S3 takes an entry within 1 us, and the request bit reads 0.
+            0x100 if self.layout.chip == BleChip::S3 => self.ram.read(off) & !REQUEST,
             // RF status checked on C3 rev v0.3 after the guest writes zero.
             // Bit meaning and other RF states remain inferred.
             0x070 => self.ram.read(off) | 2,
@@ -711,6 +744,7 @@ impl Device for BleLc {
             // Inferred FIFO: r_rwble_isr_hack extracts count [9:5]
             // and status [30:10], then writes bit 0 to pop. r_lld_core_init resets bit 31.
             0x2d8 => (self.ram.read(off) & 0x1e) | ((s.fifo.len() as u32) << 5) | (s.fifo.front().copied().unwrap_or(0) << 10),
+            _ if self.layout.chip == BleChip::S3 => listening::readback(off, self.ram.read(off)),
             _ => self.ram.read(off),
         }
     }
@@ -722,6 +756,9 @@ impl Device for BleLc {
             return WriteEffect::NONE;
         };
         if !self.accessible { return WriteEffect::NONE }
+        if self.layout.chip == BleChip::S3 && !listening::is_written_by_the_library(off) {
+            s.unmodelled(|| format!("write of {v:#010x} to BLE link controller register {off:#05x}, which Espressif's library does not use"));
+        }
         match off {
             // r_rwip_timer_hus_set cancels by masking TIMER. The FIFO-mode ISR
             // dispatches popped entries without a mask check (ROM 0x4002e722).
@@ -745,6 +782,8 @@ impl Device for BleLc {
             // One half-microsecond latency is a model choice, not a measured hardware delay.
             0x000 => {
                 self.ram.write(off, v);
+                // S3: 570 to 607 CPU cycles until the bit reads 0, five half microseconds.
+                let half_us = if self.layout.chip == BleChip::S3 { 5 * half_us } else { half_us };
                 if v & REQUEST != 0 { s.reset = Some(s.cycles + half_us); }
             }
             // Latch completion and 2 half-us ticks/us checked on C3 rev v0.3.
@@ -771,6 +810,9 @@ impl Device for BleLc {
                     + 624u64.saturating_sub((v & 0x3ff) as u64);
                 let now = s.cycles / half_us;
                 let delta = (target + PERIOD - now % PERIOD) % PERIOD;
+                if self.layout.chip == BleChip::S3 && delta >= PERIOD / 2 {
+                    s.unmodelled(|| "BLE link controller alarm set for a time already past".into());
+                }
                 s.alarm = Some(if delta >= PERIOD / 2 { s.cycles } else { (now + delta) * half_us });
             }
             _ => self.ram.write(off, v),
@@ -778,14 +820,17 @@ impl Device for BleLc {
         WriteEffect::NONE
     }
 
-    fn clock(&self) -> Option<ClockDomain> { self.state.as_ref().map(|_| ClockDomain::Cpu) }
+    fn clock(&self) -> Option<ClockDomain> {
+        // An S3 without the block's clock and power has nothing to advance.
+        self.state.as_ref().filter(|_| self.accessible || self.layout.chip == BleChip::C3).map(|_| ClockDomain::Cpu)
+    }
     fn has_deadline(&self) -> bool { self.enabled() }
     fn next_deadline(&self) -> Option<u64> {
         let half_us = self.layout.half_us_cycles;
         let s = self.state.as_ref()?;
         let half_slot = (self.ram.read(0) & 0x100 != 0 && self.ram.read(0x0c) & 1 != 0 && s.raw & 1 == 0)
             .then(|| (s.cycles / (625 * half_us) + 1) * (625 * half_us));
-        [s.reset, s.latch, s.alarm, half_slot, s.event.as_ref().map(|e| e.due)].into_iter().flatten().min().map(|t| t.saturating_sub(s.cycles).max(1))
+        [s.reset, s.latch, s.alarm, half_slot, s.event.as_ref().map(|e| e.due), s.listening.as_ref().map(|w| w.due)].into_iter().flatten().min().map(|t| t.saturating_sub(s.cycles).max(1))
     }
     fn irq_sources(&self) -> u64 {
         self.state.as_ref().is_some_and(|s| s.fifo.iter().fold(s.raw, |raw, entry| raw | entry) & self.ram.read(0x00c) != 0) as u64
@@ -802,6 +847,7 @@ impl Device for BleLc {
             s.reset = None;
             s.alarm = None;
             s.event = None;
+            s.listening = None;
             s.kicks.clear();
             s.connection = None;
             s.raw = 0;
@@ -827,7 +873,7 @@ mod tests {
 
     const DRAM_IN_SRAM: usize = 0x4000;
     const HALF_US_CYCLES: u64 = 80;
-    const LAYOUT: BleLcLayout = BleLcLayout { half_us_cycles: HALF_US_CYCLES, dram_low: 0x3fc8_0000, dram_in_sram: DRAM_IN_SRAM };
+    const LAYOUT: BleLcLayout = BleLcLayout { chip: BleChip::C3, half_us_cycles: HALF_US_CYCLES, dram_low: 0x3fc8_0000, dram_in_sram: DRAM_IN_SRAM };
 
     fn advertising_fixture() -> (BleLc, Vec<u8>) {
         let mut d = BleLc::new(LAYOUT);

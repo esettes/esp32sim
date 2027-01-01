@@ -596,6 +596,7 @@ impl SocBus {
             if self.periph.pms.take_config_changed() { self.pms_reconfigured(); }
             self.periph.report_sram_usage();
         }
+        if matches!(a & !0xfff, 0x6000_8000 | 0x6002_6000 | 0x6003_1000) { self.after_ble_write(a); }
         if matches!(a & !0xfff, 0x6000_4000 | 0x6000_9000) && self.board.uses_gpio_waveform() {
             self.board.gpio_waveform_at(self.cycles, esp_soc::pins::ChipPins::S3.routes(&self.periph.gpio, &self.periph.io_mux));
         }
@@ -1143,6 +1144,7 @@ impl SocBus {
         self.dma_lcd_step(cycles as u64);
         self.dma_m2m_step();
         if !self.periph.wifi.tx_pending.is_empty() { self.wifi_tx_step(); }
+        if self.periph.ble_lc.busy() { self.ble_step(); }
         if self.periph.aes.dma_pending { self.aes_dma_step(); }
         if self.periph.sha.dma_pending { self.sha_dma_step(); }
         if self.periph.wifi.link.ap().is_some() { self.wifi_air_step(); }
