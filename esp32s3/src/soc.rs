@@ -76,7 +76,10 @@ impl esp_soc::SocBus for SocBus {
     fn ble_command(&mut self, command: &str) -> Result<(), String> { self.ble.command(command, self.cycles, periph::CPU_HZ) }
     fn ble_keep_log(&mut self) { self.ble.lines.keep(); }
     fn ble_log_take(&mut self) -> Option<String> { self.ble.lines.take() }
-    fn ble_nearby(&mut self, list: Vec<esp_soc::ble::peer::Nearby>) -> Result<(), String> { self.ble.set_nearby(list, self.cycles, periph::CPU_HZ) }
+    fn ble_nearby(&mut self, list: Vec<esp_soc::ble::peer::Nearby>) -> Result<(), String> {
+        if self.periph.ble_lc.enabled() { return self.periph.ble_lc.set_nearby(&list) }
+        self.ble.set_nearby(list, self.cycles, periph::CPU_HZ)
+    }
     fn set_net_tap(&mut self, tap: esp_soc::netcap::NetTap) -> Result<(), String> {
         self.periph.wifi.link.set_tap(tap);
         Ok(())

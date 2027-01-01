@@ -170,4 +170,17 @@ mod tests {
         m.reboot();
         assert!(m.bus.periph.ble_lc.enabled());
     }
+
+    /// The same call feeds the full controller when it is mounted and the VHCI peer otherwise, and a reboot keeps the devices.
+    #[test]
+    fn devices_around_go_to_the_controller_that_is_mounted() {
+        use esp_soc::{ble::peer::Nearby, SocBus};
+        let list = || vec![Nearby::parse("name=Lamp").unwrap()];
+        let mut m = crate::machine([0; 6]);
+        assert!(m.bus.ble_nearby(list()).is_err());
+        m.bus.periph.enable_ble_full(false);
+        m.bus.ble_nearby(list()).unwrap();
+        m.reboot();
+        m.bus.ble_nearby(list()).unwrap();
+    }
 }

@@ -2,19 +2,21 @@
 //! ESP-IDF v5.5.5 controller. Fields remain inferred unless explicitly marked checked on C3 rev v0.3.
 //! See docs/evidence/ble-c3-advertising/README.md for derivation and limits.
 //!
-//! On the S3 the model only listens, to an air with nobody in it: `listening` runs the scan windows
-//! as measured on an S3 rev v0.2 (docs/evidence/ble-s3-listening/README.md). What was not measured
+//! On the S3 the model only listens: `listening` runs the scan windows and receives as measured on an
+//! S3 rev v0.2 (docs/evidence/ble-s3-listening/README.md), from the invented advertisers of `air`
+//! (`set_nearby`); without them nobody is on the air. What was not measured
 //! there, such as advertising, connections or a register the controller library never writes, is
 //! left in `take_unmodelled` for the SoC to report.
 use std::collections::VecDeque;
 use emu_core::ClockDomain;
 use esp_periph::{Device, RegRam, WriteEffect};
-use super::peer::{hex, Command, ReadStep, UuidRead};
+use super::peer::{hex, Command, Nearby, ReadStep, UuidRead};
 
 const REQUEST: u32 = 1 << 31;
 const TIMER: u32 = 1 << 11;
 const PERIOD: u64 = (1 << 28) * 625;
 
+mod air;
 mod listening;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,6 +67,7 @@ struct Host {
     scanning: bool,
     connecting: bool,
     read_request: Option<UuidRead>,
+    air: air::Air,
 }
 
 impl BleLc {
@@ -113,6 +116,15 @@ impl BleLc {
         self.state.as_ref().map_or(0, |s| usize::from(s.host.connecting) + usize::from(s.host.read_request.is_some())
             + usize::from(s.connection.as_ref().is_some_and(|c| c.gatt.is_some())))
     }
+    /// The invented devices an S3's scans hear, replacing the ones there were. They survive a
+    /// reset of the chip, as they are not part of it.
+    pub fn set_nearby(&mut self, devices: &[Nearby]) -> Result<(), String> {
+        if self.layout.chip != BleChip::S3 { return Err("full BLE hears devices around only on the ESP32-S3".into()) }
+        let s = self.state.as_mut().ok_or("full BLE is disabled")?;
+        s.host.air = air::Air::new(devices);
+        if let Some(window) = &mut s.listening { window.forget_packet(); }
+        Ok(())
+    }
     pub fn scanning(&self) -> bool { self.state.as_ref().is_some_and(|s| s.host.scanning) }
     pub fn observing(&self) -> bool { self.state.as_ref().is_some_and(|s| s.pub_log) }
     pub fn take_observation(&mut self) -> Option<String> {
@@ -129,12 +141,14 @@ impl BleLc {
         if self.layout.chip == BleChip::C3 { s.cycles = old.cycles; }
         s.pub_log = old.pub_log;
         s.host = old.host;
+        s.host.air.restart();
         s.packets = old.packets;
         s.dropped = old.dropped;
     }
     pub fn keep_host(&mut self, old: &mut Self) {
         if let (Some(s), Some(old)) = (&mut self.state, &mut old.state) {
             s.host = std::mem::take(&mut old.host);
+            s.host.air.restart();
             s.packets = std::mem::take(&mut old.packets);
             s.dropped = old.dropped;
         }
@@ -147,6 +161,16 @@ impl BleLc {
     pub fn busy(&self) -> bool { self.accessible && self.state.as_ref().is_some_and(|s| s.listening.is_some() || s.event.is_some() || !s.kicks.is_empty() || s.unmodelled.is_some()) }
     /// A behaviour the guest asked for and the S3 model does not reproduce, once.
     pub fn take_unmodelled(&mut self) -> Option<String> { self.state.as_mut()?.unmodelled.take() }
+}
+
+/// A packet for a receive descriptor; `start` is when its first bit came, in half microseconds.
+struct Received<'a> {
+    status: u16,
+    activity: u16,
+    channel: u8,
+    rssi: i8,
+    start: u64,
+    pdu: &'a [u8],
 }
 
 fn half(bytes: &[u8], offset: usize) -> u16 { u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) }
@@ -385,13 +409,20 @@ impl BleLc {
     }
 
     fn receive(&mut self, activity: u16, channel: u8, cycles: u64, pdu: &[u8], sram: &mut [u8]) -> Result<(), &'static str> {
-        let half_us = self.layout.half_us_cycles;
+        // Fixed -40 dBm is a virtual-radio choice, not a signal-strength measurement.
+        let next = self.deliver(self.ram.read(0x24) & 0x7fff, &Received { status: 0, activity, channel, rssi: -40, start: cycles / self.layout.half_us_cycles, pdu }, sram)?;
+        self.ram.write(0x24, next);
+        Ok(())
+    }
+
+    /// Fill the receive descriptor at `logical` and return the offset of the next one of the ring.
+    fn deliver(&self, logical: u32, packet: &Received, sram: &mut [u8]) -> Result<u32, &'static str> {
+        let Received { status, activity, channel, rssi, start, pdu } = *packet;
         if pdu.len() < 2 || pdu.len() != pdu[1] as usize + 2 || channel > 39 {
             return Err("invalid received PDU");
         }
         // RX ring stride 20 and next links checked on C3 rev v0.3 (ProbeB).
         // Head/ownership timing inferred: r_lld_core_init 0x4203cd80 / 0x4203ccb0.
-        let logical = self.ram.read(0x24) & 0x7fff;
         let rx = self.mapped(logical, 20, sram).ok_or("unmapped RX descriptor")?;
         let link = half(sram, rx);
         if link & 0x8000 != 0 { return Err("RX descriptor still owned by guest") }
@@ -403,15 +434,14 @@ impl BleLc {
         // Inferred success/status/header/activity: r_lld_adv_pkt_rx 0x400165cc..d8,
         // r_lld_rxdesc_check 0x400203aa..ca. Only error-free host packets are supported.
         // Inferred RSSI/channel: r_lld_con_rx_channel_assess 0x40019dbc..dc8.
-        // r_rf_rssi_convert 0x4002e026 sign-extends the low byte. Fixed -40 dBm is
-        // a virtual-radio choice, not a signal-strength measurement.
+        // r_rf_rssi_convert 0x4002e026 sign-extends the low byte.
         // Inferred timestamp: r_lld_con_rx_sync_time_update 0x4001a08e..ce / 0x4001a138..158.
         // Inferred 1M sync offset: r_lld_core_init 0x4203cdd6..ee writes
         // lld_exp_sync_pos_tab[0] = 40 + LC+0x90[14:8] microseconds.
         // r_lld_adv_pkt_rx_connect_post 0x40015e24..ca subtracts it and normalizes.
-        let hus = cycles / half_us + 2 * (40 + ((self.ram.read(0x90) >> 8) & 127) as u64);
+        let hus = start + 2 * (40 + ((self.ram.read(0x90) >> 8) & 127) as u64);
         let coarse = hus / 625;
-        for (off, value) in [(2, 0), (4, half(pdu, 0)), (6, (channel as u16) << 8 | (-40i8 as u8 as u16)),
+        for (off, value) in [(2, status), (4, half(pdu, 0)), (6, (channel as u16) << 8 | (rssi as u8 as u16)),
             (8, coarse as u16), (10, (coarse >> 16) as u16 & 0xfff),
             (12, activity << 11 | (624 - hus % 625) as u16), (14, 0)] {
             put_half(sram, rx + off, value);
@@ -420,8 +450,7 @@ impl BleLc {
         // r_lld_adv_pkt_rx_send_scan_req_evt 0x40016470.
         // Publish ownership last; r_lld_rxdesc_free recycles buffers and clears this bit.
         put_half(sram, rx, link | 0x8000);
-        self.ram.write(0x24, (link & 0x7fff) as u32);
-        Ok(())
+        Ok((link & 0x7fff) as u32)
     }
 
     // The virtual central selects one fixed, valid CONNECT_IND parameter set.
@@ -691,7 +720,7 @@ fn connect_request(advertising: &[u8]) -> Vec<u8> {
     pdu
 }
 
-fn airtime(len: usize, half_us: u64) -> u64 { 8 * (len as u64 + 8) * 2 * half_us }
+fn airtime(len: usize, half_us: u64) -> u64 { air::airtime(len) * half_us }
 
 fn scan_request(advertising: &[u8]) -> Vec<u8> {
     // Public simulated scanner address 02:00:00:00:00:01; RxAdd follows advertiser TxAdd.

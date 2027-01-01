@@ -31,9 +31,35 @@ Not modelled, because nothing in the library reads it back:
 
 Not measured: what losing the clock, or a reset other than bit 11, does to a controller that is running. The model stops with the clock, ignores the reset, and reports either.
 
-What a reception looks like was recorded for later and has no model. A received packet raises bit 2 of `+014`, a transmission raises nothing; a scan request leaves 150 us after the advertisement and the response starts 475 to 480 us after it (the specification's 150 + 176 + 150). A window in which a packet is still arriving ends up to about 0.6 ms later. The receive ring has ten descriptors of 20 bytes: halfword 0 bit 15 filled, 1 status (`9800h`), 2 the PDU's header, 3 channel and RSSI, 4 to 6 the time, 9 the buffer.
+## Receiving
 
-Left out: the cause field of `+2d8` keeps the last cause after the queue empties; the library looks only at the count. Registers that change when packets arrive (`+104` to `+110`, `+2cc`, `+308` and above) stay 0, as they do on a silent air until the first packet.
+`BleLc::set_nearby` (through `SocBus::ble_nearby`) puts invented advertisers around the chip, described as `--ble-nearby` does. `link_controller/air.rs` decides when each one transmits; `listening.rs` delivers what the window hears. Without it the air is silent and nothing above changes.
+
+Measured in the second session's last three runs, the ones whose recorder kept up with the packets (`link-controller-active-watch-2.log.xz`):
+
+| Behaviour | Measured | Model |
+| --- | --- | --- |
+| Receive descriptor, 20 bytes in a ring, head at `+024` | halfword 0 link and bit 15 filled, 1 status, 2 the PDU's header, 3 channel in the high byte and RSSI as a signed low byte, 4 to 6 the time, 9 the buffer | the same |
+| Status | `1000h`; `1800h` in a window that only hears the accept list. The library sets bit 15 when it frees the descriptor | the same |
+| Descriptor and interrupt (bit 2 of `+014` and of the queue) after the packet's last bit | about 5 us (the time in the descriptor is the packet's, 40 + 4 us after its first bit; the descriptor shows a median 1.4 us after that time plus the data) | 5 us |
+| `+024` | moves to the next free descriptor when the window ends, not with each packet | the same |
+| Scan request | no interrupt and no descriptor | none |
+| End of an advertisement to the start of its response | median 477 us | 476 us (150 + 176 + 150) |
+| A response still to come when the window should end | the window ends 4.5 to 5.5 us after the response's descriptor, in the 12 windows where it happened | 5 us after |
+| An advertisement still on the air when the window should end | none was delivered: all 12 windows that ran late ended with a response | lost |
+| Accept list | bit 8 of halfword 10 of the control structure asks for it (`0141h` against `0041h`) | the same |
+
+Not measured:
+
+- **The accept list's entries**, at `0C00h` of the exchange memory: 12 entries of a flags halfword (bit 15 in use, bit 14 random address, bit 1 on the accept list) and the address. Read in the code of `r_lld_white_list_add` and `lld_wl_search`. The library's own lists work with it.
+- **When the receiver begins to hear.** The earliest packet began 138 us after state 2, 12 us before START. The model hears from START.
+- **The advertisers.** They send ADV_SCAN_IND every 100 ms plus 0 to 10 ms, a fixed sequence per address, on channels 37, 38 and 39, as the specification says; the 300 us between channels are a choice. The air is ideal: no noise, no collision (the packet that starts first wins), and every request is answered. On the watch, 542 of 639 scannable advertisements got a response.
+
+A packet for which the ring has no free descriptor is reported and stops a strict run: what the chip does then was not seen. Nothing but ADV_SCAN_IND and SCAN_RSP is sent, and nothing can connect.
+
+## Left out
+
+The cause field of `+2d8` keeps the last cause after the queue empties; the library looks only at the count. Registers that change when packets arrive (`+104` to `+110`, `+2cc`, `+308` and above) stay 0. Nothing in the library was seen to depend on them: its scans work.
 
 The model reports the following through `Misc::unmodelled`, which stops a strict run: events that are not a scan (advertising, connections), windows that do not hop or whose length is not in 625 us units, an event programmed while another runs, one programmed less than 150 us ahead, an alarm in the past, writes to registers the library does not use, and reads at `+600` and above.
 
