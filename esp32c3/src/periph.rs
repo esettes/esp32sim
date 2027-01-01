@@ -274,7 +274,7 @@ impl Peripherals {
 
     pub fn new(mac: [u8; 6]) -> Self {
         Peripherals {
-            ble_lc: Default::default(),
+            ble_lc: crate::ble_lc::BleLc::new(crate::ble_lc::LAYOUT),
             i2c: Box::new(I2c::new()), spi2: Box::new(GpSpi::new()), rmt: Box::new(RmtCompact::new(CPU_HZ)), io_mux: RegRam::new(),
             adc: esp_periph::sar_adc::SarAdc::new(false, CPU_HZ),
             wifi: Box::new(crate::wifi::WifiMac::new(CPU_HZ)), fe_iq: Default::default(), i2c_mst: Default::default(),
